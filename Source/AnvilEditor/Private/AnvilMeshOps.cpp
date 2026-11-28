@@ -2450,6 +2450,7 @@ bool FAnvilMeshOps::DissolveEdges(FDynamicMesh3& Mesh, const FGroupTopology& Top
 		return false;
 	}
 
+	TSet<int32> Merged;
 	for (int32 Tid : Mesh.TriangleIndicesItr())
 	{
 		const int32 OldG = Mesh.GetTriangleGroup(Tid);
@@ -2457,9 +2458,11 @@ bool FAnvilMeshOps::DissolveEdges(FDynamicMesh3& Mesh, const FGroupTopology& Top
 		if (NewG != OldG)
 		{
 			Mesh.SetTriangleGroup(Tid, NewG);
+			Merged.Add(NewG);
 		}
 	}
 
+	RemoveRedundantVertices(Mesh, &Merged);
 	return true;
 }
 
@@ -2481,7 +2484,175 @@ bool FAnvilMeshOps::MergeFaces(FDynamicMesh3& Mesh, const TArray<int32>& GroupID
 			bChanged = true;
 		}
 	}
+	if (bChanged)
+	{
+		const TSet<int32> Target = { TargetGroup };
+		RemoveRedundantVertices(Mesh, &Target);
+	}
 	return bChanged;
+}
+
+int32 FAnvilMeshOps::RemoveRedundantVertices(FDynamicMesh3& Mesh, const TSet<int32>* OnlyGroups)
+{
+	// A vertex is needed only where it is a corner of some face. Left behind by dissolving / merging, it is either
+	// inside one flat face, or on a straight edge between two faces (or on a straight open border): it adds
+	// triangle edges that look like edges but cannot be selected. Such a vertex is collapsed into its neighbour
+	// along that line / in that face, as long as no triangle around it turns over or vanishes.
+	const double CosBend = FMath::Cos(FMath::DegreesToRadians(FAnvilGroupTopology::BendDegrees));
+	int32 Removed = 0;
+
+	auto WouldFlip = [&Mesh](int32 Remove, int32 Keep) -> bool
+	{
+		const FVector3d KeepPos = Mesh.GetVertex(Keep);
+		bool bBad = false;
+		Mesh.EnumerateVertexTriangles(Remove, [&](int32 Tid)
+		{
+			const FIndex3i T = Mesh.GetTriangle(Tid);
+			if (T.Contains(Keep))
+			{
+				return;   // this one disappears with the collapse
+			}
+			FVector3d P[3] = { Mesh.GetVertex(T.A), Mesh.GetVertex(T.B), Mesh.GetVertex(T.C) };
+			// Same cross product before and after (GetTriNormal winds the other way round).
+			const FVector3d OldN = (P[1] - P[0]).Cross(P[2] - P[0]);
+			for (int32 j = 0; j < 3; ++j)
+			{
+				if (T[j] == Remove)
+				{
+					P[j] = KeepPos;
+				}
+			}
+			FVector3d NewN = (P[1] - P[0]).Cross(P[2] - P[0]);
+			const double Len = NewN.Length();
+			if (Len < 1e-6 || NewN.Dot(OldN) < 0.999 * Len * OldN.Length())
+			{
+				bBad = true;
+			}
+		});
+		return bBad;
+	};
+
+	bool bProgress = true;
+	for (int32 Pass = 0; Pass < 64 && bProgress; ++Pass)
+	{
+		bProgress = false;
+		for (int32 Vid : Mesh.VertexIndicesItr())
+		{
+			// Faces around the vertex, and the edges at it that separate two faces or border the mesh.
+			TSet<int32> Groups;
+			Mesh.EnumerateVertexTriangles(Vid, [&](int32 Tid)
+			{
+				Groups.Add(Mesh.GetTriangleGroup(Tid));
+			});
+			if (Groups.Num() == 0 || Groups.Num() > 2)
+			{
+				continue;
+			}
+			if (OnlyGroups)
+			{
+				// A vertex on the rim of an edited face counts too: only one of its faces needs to be one we edited.
+				bool bAnyInside = false;
+				for (int32 G : Groups)
+				{
+					bAnyInside |= OnlyGroups->Contains(G);
+				}
+				if (!bAnyInside)
+				{
+					continue;
+				}
+			}
+
+			TArray<int32> Candidates;
+			TArray<int32> Splitting;
+			for (int32 Eid : Mesh.VtxEdgesItr(Vid))
+			{
+				const FIndex2i T = Mesh.GetEdgeT(Eid);
+				if (T.B == IndexConstants::InvalidID || Mesh.GetTriangleGroup(T.A) != Mesh.GetTriangleGroup(T.B))
+				{
+					Splitting.Add(Eid);
+				}
+			}
+
+			if (Splitting.Num() == 0)
+			{
+				// Inside one face: only if the face is flat here.
+				bool bFlat = true;
+				FVector3d N0 = FVector3d::Zero();
+				Mesh.EnumerateVertexTriangles(Vid, [&](int32 Tid)
+				{
+					const FVector3d N = Mesh.GetTriNormal(Tid);
+					if (N0.IsZero())
+					{
+						N0 = N;
+					}
+					bFlat &= N.Dot(N0) > 0.9999;
+				});
+				if (!bFlat)
+				{
+					continue;
+				}
+				for (int32 Nbr : Mesh.VtxVerticesItr(Vid))
+				{
+					Candidates.Add(Nbr);
+				}
+			}
+			else if (Splitting.Num() == 2)
+			{
+				// On one edge of the face(s): only if that edge runs straight through the vertex.
+				const FIndex2i EA = Mesh.GetEdgeV(Splitting[0]);
+				const FIndex2i EB = Mesh.GetEdgeV(Splitting[1]);
+				const int32 A = EA.A == Vid ? EA.B : EA.A;
+				const int32 B = EB.A == Vid ? EB.B : EB.A;
+				FVector3d DA = Mesh.GetVertex(Vid) - Mesh.GetVertex(A);
+				FVector3d DB = Mesh.GetVertex(B) - Mesh.GetVertex(Vid);
+				if (!DA.Normalize() || !DB.Normalize() || DA.Dot(DB) < CosBend)
+				{
+					continue;
+				}
+				// Each face on either side must be flat around the vertex too.
+				bool bFlat = true;
+				TMap<int32, FVector3d> GroupNormal;
+				Mesh.EnumerateVertexTriangles(Vid, [&](int32 Tid)
+				{
+					const FVector3d N = Mesh.GetTriNormal(Tid);
+					if (const FVector3d* N0 = GroupNormal.Find(Mesh.GetTriangleGroup(Tid)))
+					{
+						bFlat &= N.Dot(*N0) > 0.9999;
+					}
+					else
+					{
+						GroupNormal.Add(Mesh.GetTriangleGroup(Tid), N);
+					}
+				});
+				if (!bFlat)
+				{
+					continue;
+				}
+				Candidates = { A, B };
+			}
+			else
+			{
+				continue;
+			}
+
+			for (int32 Keep : Candidates)
+			{
+				const int32 Eid = Mesh.FindEdge(Keep, Vid);
+				if (Eid == IndexConstants::InvalidID || WouldFlip(Vid, Keep))
+				{
+					continue;
+				}
+				FDynamicMesh3::FEdgeCollapseInfo Info;
+				if (Mesh.CollapseEdge(Keep, Vid, 0.0, Info) == EMeshResult::Ok)
+				{
+					++Removed;
+					bProgress = true;
+					break;
+				}
+			}
+		}
+	}
+	return Removed;
 }
 
 bool FAnvilMeshOps::DeleteFaces(FDynamicMesh3& Mesh, const TArray<int32>& GroupIDs)

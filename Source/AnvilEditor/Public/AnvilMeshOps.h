@@ -192,6 +192,12 @@ public:
 
 	static bool DissolveEdges(UE::Geometry::FDynamicMesh3& Mesh, const UE::Geometry::FGroupTopology& Topology, const TArray<int32>& GroupEdgeIDs);
 	static bool MergeFaces(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& GroupIDs);
+	/**
+	 * Removes vertices that are no corner of any face: inside one flat face, or on a straight edge / border that
+	 * runs through them (left behind by dissolving loop cuts, merging faces...). Their triangle edges look like
+	 * real edges in the wireframe. Only vertices touching OnlyGroups (all when null). Returns how many went.
+	 */
+	static int32 RemoveRedundantVertices(UE::Geometry::FDynamicMesh3& Mesh, const TSet<int32>* OnlyGroups = nullptr);
 	static bool DeleteFaces(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& GroupIDs);
 	static bool FillOpenHoles(UE::Geometry::FDynamicMesh3& Mesh, double UnitsPerUVTile);
 	static bool BridgeTwoFaces(UE::Geometry::FDynamicMesh3& Mesh, const UE::Geometry::FGroupTopology& Topology, int32 GroupA, int32 GroupB, double UnitsPerUVTile);

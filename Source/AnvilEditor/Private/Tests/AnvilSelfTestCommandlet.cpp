@@ -735,12 +735,13 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	}
 
 	// ---------------------------------------------------------------- dissolve / merge
+	for (int32 NumCuts = 1; NumCuts <= 3; ++NumCuts)
 	{
-		const TCHAR* Name = TEXT("DissolveEdges");
+		const FString Name = FString::Printf(TEXT("DissolveEdges(loop cuts=%d)"), NumCuts);
 		FDynamicMesh3 Mesh = MakeBox();
 		{
 			FAnvilGroupTopology Topo(&Mesh);
-			FAnvilMeshOps::InsertLoopCut(Mesh, Topo, FindEdgeBetween(Mesh, Topo, Up, Front), 0.5, 1);
+			FAnvilMeshOps::InsertLoopCut(Mesh, Topo, FindEdgeBetween(Mesh, Topo, Up, Front), 0.5, NumCuts);
 		}
 		// The loop cut made 4 new edges, each between two halves of an original face: both sides share a normal.
 		const FAnvilGroupTopology Topo(&Mesh);
@@ -755,11 +756,24 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 				CutEdges.Add(Eid);
 			}
 		}
-		Ctx.Check(CutEdges.Num() == 4, Name, FString::Printf(TEXT("test setup: %d cut edges found, expected 4"), CutEdges.Num()));
+		Ctx.Check(CutEdges.Num() == 4 * NumCuts, Name, FString::Printf(TEXT("test setup: %d cut edges found, expected %d"), CutEdges.Num(), 4 * NumCuts));
 		const bool bOk = FAnvilMeshOps::DissolveEdges(Mesh, Topo, CutEdges);
 		Ctx.Check(bOk, Name, TEXT("returned false"));
 		Validate(Ctx, Name, Mesh, true);
+		ExpectNear(Ctx, Name, TEXT("volume"), Volume(Mesh), BoxVolume);
 		Ctx.Check(NumGroups(Mesh) == 6, Name, FString::Printf(TEXT("%d faces after dissolving the loop, expected 6"), NumGroups(Mesh)));
+		// The cut's vertices are no corners any more: left in, their triangle edges show as fake edges.
+		Ctx.Check(Mesh.VertexCount() == 8 && Mesh.TriangleCount() == 12, Name,
+			FString::Printf(TEXT("%d vertices / %d triangles after dissolving, expected the box's 8 / 12 (leftover cut vertices)"), Mesh.VertexCount(), Mesh.TriangleCount()));
+		const FDynamicMeshUVOverlay* UVs = Mesh.Attributes()->PrimaryUV();
+		int32 Collapsed = 0;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			FVector2f A, B, C;
+			UVs->GetTriElements(Tid, A, B, C);
+			Collapsed += (FMath::Abs((B - A) ^ (C - A)) < 1e-8f) ? 1 : 0;
+		}
+		Ctx.Check(Collapsed == 0, Name, FString::Printf(TEXT("%d triangles with collapsed UVs"), Collapsed));
 	}
 	{
 		const TCHAR* Name = TEXT("SubdivideFaces+MergeFaces");
@@ -789,6 +803,8 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		Ctx.Check(bMerged, Name, TEXT("merge returned false"));
 		Validate(Ctx, Name, Mesh, true);
 		Ctx.Check(NumGroups(Mesh) == 6, Name, FString::Printf(TEXT("%d faces after merging back, expected 6"), NumGroups(Mesh)));
+		Ctx.Check(Mesh.VertexCount() == 8, Name, FString::Printf(TEXT("%d vertices after merging back, expected 8 (leftover subdivide vertices)"), Mesh.VertexCount()));
+		ExpectNear(Ctx, Name, TEXT("volume after merge"), Volume(Mesh), BoxVolume);
 	}
 
 	// ---------------------------------------------------------------- connect / knife
