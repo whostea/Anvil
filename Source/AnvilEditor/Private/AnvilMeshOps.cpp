@@ -2016,6 +2016,18 @@ bool FAnvilMeshOps::InsetFaces(
 		return false;
 	}
 
+	// The inset faces stay where they are: remember how they are textured, and with what.
+	TMap<int32, FAnvilUVFrame> Frames;
+	FAnvilMeshOps::CaptureUVFrames(Mesh, &GroupIDs, Frames);
+	TMap<int32, int32> GroupMaterial;
+	if (const FDynamicMeshMaterialAttribute* MatAttr = Mesh.Attributes()->GetMaterialID())
+	{
+		for (int32 Tid : SelectedTris)
+		{
+			GroupMaterial.FindOrAdd(Mesh.GetTriangleGroup(Tid), MatAttr->GetValue(Tid));
+		}
+	}
+
 	FInsetMeshRegion InsetOp(&Mesh);
 	InsetOp.Triangles = SelectedTris;
 	InsetOp.InsetDistance = InsetDist;
@@ -2046,10 +2058,52 @@ bool FAnvilMeshOps::InsetFaces(
 	}
 	OutInnerGroupIDs = InnerGroups.Array();
 
-	if (AllStitchTris.Num() > 0)
+	// The ring is cut out of the face it was inset into and lies in its plane: same material, and the face's own
+	// texture runs on across it (not a fresh box projection and the default material).
+	TMap<int32, FAnvilUVFrame> RingFrames;
+	TArray<int32> RingGroups;
+	TArray<int32> BoxTris;
+	FDynamicMeshMaterialAttribute* MatAttr = Mesh.Attributes()->GetMaterialID();
+	for (int32 Tid : AllStitchTris)
 	{
-		ApplyBoxPlanarUVs(Mesh, &AllStitchTris, UnitsPerUVTile, FTransform::Identity, false);
+		if (!Mesh.IsTriangle(Tid))
+		{
+			continue;
+		}
+		const int32 Ring = Mesh.GetTriangleGroup(Tid);
+		const FVector3d N = Mesh.GetTriNormal(Tid);
+		int32 Source = INDEX_NONE;
+		double BestDot = 0.999;
+		for (const TPair<int32, FAnvilUVFrame>& F : Frames)
+		{
+			if (F.Value.bValid && F.Value.Normal.Dot(N) > BestDot)
+			{
+				BestDot = F.Value.Normal.Dot(N);
+				Source = F.Key;
+			}
+		}
+		if (Source == INDEX_NONE)
+		{
+			BoxTris.Add(Tid);   // a bent face: no plane to continue
+			continue;
+		}
+		if (!RingFrames.Contains(Ring))
+		{
+			RingFrames.Add(Ring, Frames[Source]);
+			RingGroups.Add(Ring);
+		}
+		if (MatAttr && GroupMaterial.Contains(Source))
+		{
+			MatAttr->SetValue(Tid, GroupMaterial[Source]);
+		}
 	}
+	if (BoxTris.Num() > 0)
+	{
+		AnvilMeshInternal::InheritMaterialFromNeighbours(Mesh, BoxTris);
+		ApplyBoxPlanarUVs(Mesh, &BoxTris, UnitsPerUVTile, FTransform::Identity, false);
+	}
+	FAnvilMeshOps::ApplyUVFrames(Mesh, RingFrames, RingGroups, nullptr);
+	FAnvilMeshOps::ApplyUVFrames(Mesh, Frames, OutInnerGroupIDs, nullptr);
 	return true;
 }
 

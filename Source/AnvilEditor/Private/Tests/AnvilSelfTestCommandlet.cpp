@@ -248,6 +248,88 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		Ctx.Check(Inner.Num() == 1, Name, FString::Printf(TEXT("%d inner faces returned, expected 1"), Inner.Num()));
 		Ctx.Check(NumGroups(Mesh) == 10, Name, FString::Printf(TEXT("%d faces, expected 10"), NumGroups(Mesh)));
 	}
+	for (const FVector3d& Dir : { Up, Front })
+	{
+		// The ring an inset cuts out of a face is still that face's surface: its material, its texture running on
+		// without a seam into the inner face, nothing moved on the face's outer corners.
+		const FString Name = FString::Printf(TEXT("InsetFaces(keeps material and texture, %s)"), *Dir.ToString());
+		FDynamicMesh3 Mesh = MakeBox();
+		FDynamicMeshMaterialAttribute* Mat = Mesh.Attributes()->GetMaterialID();
+		const int32 Face = FindGroupFacing(Mesh, Dir);
+		FDynamicMeshUVOverlay* UVs = Mesh.Attributes()->PrimaryUV();
+		// Shift the face's texture, so a fresh projection cannot match it by chance.
+		TSet<int32> FaceElements;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			if (Mesh.GetTriangleGroup(Tid) == Face)
+			{
+				const FIndex3i TE = UVs->GetTriangle(Tid);
+				FaceElements.Append({ TE.A, TE.B, TE.C });
+			}
+		}
+		for (int32 E : FaceElements)
+		{
+			UVs->SetElement(E, UVs->GetElement(E) + FVector2f(0.37f, 0.21f));
+		}
+		TMap<FVector3d, FVector2f> CornerUV;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			const bool bFace = Mesh.GetTriangleGroup(Tid) == Face;
+			Mat->SetValue(Tid, bFace ? 2 : 0);
+			if (bFace)
+			{
+				const FIndex3i TV = Mesh.GetTriangle(Tid);
+				const FIndex3i TE = UVs->GetTriangle(Tid);
+				for (int32 j = 0; j < 3; ++j)
+				{
+					CornerUV.Add(Mesh.GetVertex(TV[j]), UVs->GetElement(TE[j]));
+				}
+			}
+		}
+		TArray<int32> Inner;
+		Ctx.Check(FAnvilMeshOps::InsetFaces(Mesh, { Face }, 40.0, Tile, Inner), Name, TEXT("returned false"));
+		Validate(Ctx, Name, Mesh, true);
+		int32 WrongMaterial = 0;
+		int32 Moved = 0;
+		int32 Seams = 0;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			if (Mesh.GetTriNormal(Tid).Dot(Dir) < 0.999)
+			{
+				continue;
+			}
+			WrongMaterial += Mat->GetValue(Tid) != 2 ? 1 : 0;
+			const FIndex3i TV = Mesh.GetTriangle(Tid);
+			const FIndex3i TE = UVs->GetTriangle(Tid);
+			for (int32 j = 0; j < 3; ++j)
+			{
+				if (const FVector2f* Old = CornerUV.Find(Mesh.GetVertex(TV[j])))
+				{
+					Moved += (UVs->GetElement(TE[j]) - *Old).Length() > 1e-3f ? 1 : 0;
+				}
+			}
+			const FIndex3i Nbrs = Mesh.GetTriNeighbourTris(Tid);
+			for (int32 j = 0; j < 3; ++j)
+			{
+				if (Nbrs[j] == IndexConstants::InvalidID || Mesh.GetTriNormal(Nbrs[j]).Dot(Dir) < 0.999)
+				{
+					continue;
+				}
+				// Both triangles must give the shared corners the same UV.
+				for (int32 k = 0; k < 2; ++k)
+				{
+					const int32 Vid = TV[(j + k) % 3];
+					const FIndex3i NV = Mesh.GetTriangle(Nbrs[j]);
+					const FIndex3i NE = UVs->GetTriangle(Nbrs[j]);
+					const int32 NC = NV.A == Vid ? 0 : (NV.B == Vid ? 1 : 2);
+					Seams += (UVs->GetElement(TE[(j + k) % 3]) - UVs->GetElement(NE[NC])).Length() > 1e-3f ? 1 : 0;
+				}
+			}
+		}
+		Ctx.Check(WrongMaterial == 0, Name, FString::Printf(TEXT("%d triangles of the face lost its material"), WrongMaterial));
+		Ctx.Check(Moved == 0, Name, FString::Printf(TEXT("%d corners of the face moved in UV space"), Moved));
+		Ctx.Check(Seams == 0, Name, FString::Printf(TEXT("%d texture jumps between the ring and the inner face"), Seams));
+	}
 
 	// ---------------------------------------------------------------- bevel
 	for (int32 Segments : { 0, 1, 4 })
