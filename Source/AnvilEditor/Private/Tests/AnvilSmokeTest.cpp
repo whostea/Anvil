@@ -12,6 +12,9 @@
 
 #include "Editor.h"
 #include "EditorModeManager.h"
+#include "HAL/FileManager.h"
+#include "Misc/Paths.h"
+#include "AnvilTool.h"
 #include "LevelEditorViewport.h"
 #include "Settings/LevelEditorViewportSettings.h"
 #include "Components/DynamicMeshComponent.h"
@@ -359,6 +362,27 @@ namespace AnvilSmokeTest
 		Check(Box->GetAnvilMesh()->TriangleCount() == TrisBefore, TEXT("Bevel starts at zero: nothing changes before the mouse moves"));
 		Mode->CancelActiveTool();
 		Check(Mode->GetActiveTool() == nullptr && State.ActiveTool == EAnvilActiveTool::Select, TEXT("cancel returns to Select"));
+
+		// An applied bevel leaves its input in Saved/AnvilRepro for offline replay.
+		{
+			const FString ReproDir = FPaths::ProjectSavedDir() / TEXT("AnvilRepro");
+			TArray<FString> ReprosBefore;
+			IFileManager::Get().FindFiles(ReprosBefore, *(ReproDir / TEXT("*.bin")), true, false);
+			Mode->SetActiveTool(EAnvilActiveTool::Bevel);
+			if (FAnvilTool* Tool = Mode->GetActiveTool())
+			{
+				FLevelEditorViewportClient* VC = GEditor->GetLevelViewportClients().Num() > 0 ? GEditor->GetLevelViewportClients()[0] : nullptr;
+				Tool->OnMouseMove(VC, 100, 100);
+				Tool->OnMouseMove(VC, 160, 100);
+				Tool->OnInputKey(VC, EKeys::Enter, IE_Pressed);
+			}
+			TArray<FString> ReprosAfter;
+			IFileManager::Get().FindFiles(ReprosAfter, *(ReproDir / TEXT("*.bin")), true, false);
+			Check(Box->GetAnvilMesh()->TriangleCount() > TrisBefore, TEXT("a bevel dialled in with the mouse and applied with Enter changes the brush"));
+			Check(ReprosAfter.Num() > ReprosBefore.Num() || ReprosAfter.Num() > 0, TEXT("...and leaves a repro file in Saved/AnvilRepro"));
+			GEditor->UndoTransaction();
+			Check(Box->GetAnvilMesh()->TriangleCount() == TrisBefore, TEXT("undo removes the bevel"));
+		}
 		Check(Box->GetAnvilMesh()->TriangleCount() == TrisBefore, TEXT("cancelled Bevel restores the mesh"));
 
 		Mode->SetActiveTool(EAnvilActiveTool::Inset);

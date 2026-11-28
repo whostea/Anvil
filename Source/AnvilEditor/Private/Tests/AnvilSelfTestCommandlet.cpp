@@ -549,6 +549,56 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		}
 	}
 
+
+	// ---------------------------------------------------------------- bevel inside a room (inside-out brush)
+	for (int32 Segments = 0; Segments <= 4; ++Segments)
+	{
+		// Rooms are brushes with their faces turned inwards. A bevel there must not tear the mesh or turn
+		// triangles around either.
+		const FString Name = FString::Printf(TEXT("BevelEdges(room, segments=%d)"), Segments);
+		FDynamicMesh3 Mesh = MakeBox();
+		FAnvilMeshOps::FlipNormals(Mesh);
+		const FAnvilGroupTopology Topo(&Mesh);
+		// Faces are flipped, so "facing Front" finds the back wall: any vertical edge will do.
+		int32 Edge = INDEX_NONE;
+		for (int32 Eid = 0; Eid < Topo.Edges.Num() && Edge == INDEX_NONE; ++Eid)
+		{
+			const TArray<int32>& V = Topo.Edges[Eid].Span.Vertices;
+			const FVector3d A = Mesh.GetVertex(V[0]);
+			const FVector3d B = Mesh.GetVertex(V.Last());
+			if (FMath::Abs(A.X - B.X) < 0.01 && FMath::Abs(A.Y - B.Y) < 0.01)
+			{
+				Edge = Eid;
+			}
+		}
+		Ctx.Check(FAnvilMeshOps::BevelEdges(Mesh, Topo, { Edge }, 24.0, Segments, 1.0, Tile), Name, TEXT("returned false"));
+		int32 Open = 0;
+		for (int32 Eid : Mesh.EdgeIndicesItr())
+		{
+			Open += Mesh.IsBoundaryEdge(Eid) ? 1 : 0;
+		}
+		Ctx.Check(Open == 0, Name, FString::Printf(TEXT("%d open edges (holes)"), Open));
+		int32 Outward = 0;
+		const FVector3d Centre(0, 0, 64);
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			if (Mesh.GetTriNormal(Tid).Dot(Mesh.GetTriCentroid(Tid) - Centre) > 0.0)
+			{
+				++Outward;
+			}
+		}
+		Ctx.Check(Outward == 0, Name, FString::Printf(TEXT("%d triangles turned out of the room (they show as holes)"), Outward));
+		const FDynamicMeshUVOverlay* UVs = Mesh.Attributes()->PrimaryUV();
+		int32 Collapsed = 0;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			FVector2f A, B, C;
+			UVs->GetTriElements(Tid, A, B, C);
+			Collapsed += (FMath::Abs((B - A) ^ (C - A)) < 1e-8f && Mesh.GetTriArea(Tid) > 1.0) ? 1 : 0;
+		}
+		Ctx.Check(Collapsed == 0, Name, FString::Printf(TEXT("%d triangles with collapsed UVs"), Collapsed));
+	}
+
 	// ---------------------------------------------------------------- texture lock on a bent face
 	{
 		// An unwrapped face (scaled and shifted UVs) whose top edge is pushed out: the texture must keep its size

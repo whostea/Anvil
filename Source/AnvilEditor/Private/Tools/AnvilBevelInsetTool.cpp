@@ -5,6 +5,11 @@
 
 #include "EditorViewportClient.h"
 #include "ScopedTransaction.h"
+#include "Materials/MaterialInterface.h"
+#include "Misc/DateTime.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/MemoryWriter.h"
 
 using namespace UE::Geometry;
 
@@ -26,6 +31,42 @@ namespace AnvilBevelLocal
 		}
 		const FVector Focus = Target ? Target->GetComponentsBoundingBox(true).GetCenter() : FVector::ZeroVector;
 		return FMath::Max(0.02, FVector::Distance(ViewportClient->GetViewLocation(), Focus) * 0.0009);
+	}
+}
+
+namespace AnvilBevelLocal
+{
+	/**
+	 * Every applied bevel / inset leaves its exact input behind in Saved/AnvilRepro (mesh before, selection,
+	 * amount, segments, roundness, material slots, mesh after), so a bad result seen in the editor can be
+	 * replayed offline by the AnvilInspect commandlet instead of guessed at.
+	 */
+	void SaveRepro(const FAnvilMeshSnapshot& Before, const FDynamicMesh3& After, const TArray<int32>& Elements, bool bIsBevel, bool bOnEdges,
+		double Amount, int32 Segments, double Roundness, double UnitsPerUVTile)
+	{
+		TArray<uint8> Bytes;
+		FMemoryWriter Ar(Bytes);
+		int32 Version = 1;
+		Ar << Version;
+		int32 Kind = bIsBevel ? (bOnEdges ? 0 : 1) : 2;
+		Ar << Kind;
+		TArray<int32> Ids = Elements;
+		Ar << Ids;
+		Ar << Amount << Segments << Roundness << UnitsPerUVTile;
+		TArray<FString> Slots;
+		for (const TObjectPtr<UMaterialInterface>& M : Before.Materials)
+		{
+			Slots.Add(M ? M->GetPathName() : FString(TEXT("None")));
+		}
+		Ar << Slots;
+		FDynamicMesh3 BeforeCopy(Before.Mesh);
+		BeforeCopy.Serialize(Ar);
+		FDynamicMesh3 AfterCopy(After);
+		AfterCopy.Serialize(Ar);
+
+		const FString Dir = FPaths::ProjectSavedDir() / TEXT("AnvilRepro");
+		const FString Stamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
+		FFileHelper::SaveArrayToFile(Bytes, *(Dir / FString::Printf(TEXT("%s_%s.bin"), bIsBevel ? TEXT("bevel") : TEXT("inset"), *Stamp)));
 	}
 }
 
@@ -179,6 +220,11 @@ void FAnvilBevelInsetTool::Commit()
 
 	if (AAnvilMeshActor* Target = Actor.Get())
 	{
+		if (Target->GetAnvilMesh())
+		{
+			AnvilBevelLocal::SaveRepro(PreSnapshot, *Target->GetAnvilMesh(), Elements, bIsBevel, bOnEdges, CurrentValue,
+				State.BevelSegments, State.BevelRoundness, State.GetUnitsPerUVTile());
+		}
 		Target->CommitMeshEdit(true, true);
 		const FScopedTransaction Tx(bIsBevel
 			? NSLOCTEXT("Anvil", "TxBevel", "Anvil Bevel")
