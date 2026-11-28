@@ -5,6 +5,7 @@
 #include "Components/DynamicMeshComponent.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "GroupTopology.h"
+#include "AnvilGroupTopology.h"
 #include "Misc/Change.h"
 #include "AnvilMeshActor.generated.h"
 

@@ -481,7 +481,7 @@ const FGroupTopology& AAnvilMeshActor::GetGroupTopology()
 	const FDynamicMesh3* Mesh = GetAnvilMesh();
 	if (!CachedTopology || bTopologyDirty || (Mesh && CachedTopology->GetMesh() != Mesh))
 	{
-		CachedTopology = MakeUnique<FGroupTopology>(Mesh, true);
+		CachedTopology = MakeUnique<FAnvilGroupTopology>(Mesh);
 		bTopologyDirty = false;
 	}
 	return *CachedTopology;

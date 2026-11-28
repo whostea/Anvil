@@ -271,7 +271,8 @@ bool UAnvilEditorMode::StartTracking(FEditorViewportClient* InViewportClient, FV
 		bHasValidWidgetPivot &&
 		HasElementSelection() &&
 		InViewportClient &&
-		InViewportClient->GetCurrentWidgetAxis() != EAxisList::None)
+		InViewportClient->GetCurrentWidgetAxis() != EAxisList::None &&
+		!(InViewport && InViewport->KeyState(EKeys::RightMouseButton) && !InViewport->KeyState(EKeys::LeftMouseButton)))
 	{
 		BeginSubElementDrag(InViewportClient->IsShiftPressed());
 		return bIsDraggingSubElements;
@@ -322,7 +323,8 @@ void UAnvilEditorMode::BeginSubElementDrag(bool bShiftExtrude)
 
 	// The deformer works on a private copy of the mesh so every mouse delta re-solves from the same base.
 	DragBaseMeshCopy.Copy(*Actor->GetAnvilMesh(), true, true, true, true);
-	DragTopologyCopy = FGroupTopology(&DragBaseMeshCopy, true);
+	DragTopologyCopy = FAnvilGroupTopology(&DragBaseMeshCopy);
+	FAnvilMeshOps::CaptureUVFrames(DragBaseMeshCopy, nullptr, DragUVFrames);
 	ActiveDeformer = MakeUnique<FGroupTopologyDeformer>();
 	ActiveDeformer->Initialize(&DragBaseMeshCopy, &DragTopologyCopy);
 
@@ -368,7 +370,8 @@ bool UAnvilEditorMode::StartShiftExtrude(const FVector& WorldDragDir)
 		LastSelectedGroup = NewTopGroups[0];
 
 		DragBaseMeshCopy.Copy(*Actor->GetAnvilMesh(), true, true, true, true);
-		DragTopologyCopy = FGroupTopology(&DragBaseMeshCopy, true);
+		DragTopologyCopy = FAnvilGroupTopology(&DragBaseMeshCopy);
+		FAnvilMeshOps::CaptureUVFrames(DragBaseMeshCopy, nullptr, DragUVFrames);
 		ActiveDeformer = MakeUnique<FGroupTopologyDeformer>();
 		ActiveDeformer->Initialize(&DragBaseMeshCopy, &DragTopologyCopy);
 		ActiveDeformer->SetActiveHandleFaces(SelectedGroups.Array());
@@ -403,7 +406,7 @@ bool UAnvilEditorMode::StartShiftExtrude(const FVector& WorldDragDir)
 		TArray<int32> FinTips;
 		Actor->EditAnvilMesh([&](FDynamicMesh3& Mesh)
 		{
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			bOk = FAnvilMeshOps::ExtrudeEdges(Mesh, Topo, SelectedEdges.Array(), Probe, State.GetUnitsPerUVTile(), &FinTips);
 		}, true, false);
 		if (!bOk)
@@ -413,7 +416,8 @@ bool UAnvilEditorMode::StartShiftExtrude(const FVector& WorldDragDir)
 		}
 
 		DragBaseMeshCopy.Copy(*Actor->GetAnvilMesh(), true, true, true, true);
-		DragTopologyCopy = FGroupTopology(&DragBaseMeshCopy, true);
+		DragTopologyCopy = FAnvilGroupTopology(&DragBaseMeshCopy);
+		FAnvilMeshOps::CaptureUVFrames(DragBaseMeshCopy, nullptr, DragUVFrames);
 
 		const double Tol = 1e-3;
 		TSet<int32> NewEdges;
@@ -444,7 +448,7 @@ bool UAnvilEditorMode::StartShiftExtrude(const FVector& WorldDragDir)
 		{
 			Actor->ApplySnapshot(DragPreSnapshot, false);
 			DragBaseMeshCopy.Copy(*Actor->GetAnvilMesh(), true, true, true, true);
-			DragTopologyCopy = FGroupTopology(&DragBaseMeshCopy, true);
+			DragTopologyCopy = FAnvilGroupTopology(&DragBaseMeshCopy);
 			return false;
 		}
 
@@ -479,6 +483,14 @@ bool UAnvilEditorMode::StartShiftExtrude(const FVector& WorldDragDir)
 
 bool UAnvilEditorMode::InputDelta(FEditorViewportClient* InViewportClient, FViewport* InViewport, FVector& InDrag, FRotator& InRot, FVector& InScale)
 {
+	// Only the left button moves things with the gizmo. A right-button drag that started on a handle must not
+	// rotate or move the selection (the engine maps it to a rotation).
+	if (InViewport && InViewport->KeyState(EKeys::RightMouseButton) && !InViewport->KeyState(EKeys::LeftMouseButton) &&
+		InViewportClient && InViewportClient->GetCurrentWidgetAxis() != EAxisList::None)
+	{
+		return true;
+	}
+
 	if (!bIsDraggingSubElements || !ActiveActor.IsValid())
 	{
 		return Super::InputDelta(InViewportClient, InViewport, InDrag, InRot, InScale);
@@ -501,7 +513,7 @@ bool UAnvilEditorMode::InputDelta(FEditorViewportClient* InViewportClient, FView
 		{
 			// Could not extrude (e.g. interior edges): fall back to a plain move of the original selection.
 			DragBaseMeshCopy.Copy(*ActiveActor->GetAnvilMesh(), true, true, true, true);
-			DragTopologyCopy = FGroupTopology(&DragBaseMeshCopy, true);
+			DragTopologyCopy = FAnvilGroupTopology(&DragBaseMeshCopy);
 			ActiveDeformer = MakeUnique<FGroupTopologyDeformer>();
 			ActiveDeformer->Initialize(&DragBaseMeshCopy, &DragTopologyCopy);
 			if (FAnvilEditorState::Get().SelectMode == EAnvilSelectMode::Face)
@@ -719,40 +731,95 @@ void UAnvilEditorMode::UpdateSubElementDrag(const FVector& WorldDelta, const FRo
 			FAnvilMeshOps::ApplyBoxPlanarUVs(Mesh, &FinTriArray, State.GetUnitsPerUVTile(), DragActorTransform, false);
 		}
 
-		// Re-project UVs on touched triangles when the matching texture lock is off, and always on the new
-		// side strip of an extrude (its UVs only make sense once it has a real size).
+		// Texture lock. A face the drag moves as a whole carries its texture along when the matching lock is on;
+		// with the lock off the texture stays where it was in the brush and the face slides over it. A face the
+		// drag bends (some of its corners move, some stay) keeps its texture in place - like Hammer - instead of
+		// stretching it, as long as "Texture Lock: Component Edits" is on. Brand-new faces (the side strip of a
+		// Shift+drag extrude) get a fresh projection once they have a real size.
 		const bool bDidMove = !DragAccumulatedWorldDelta.IsNearlyZero();
+		const bool bDidTurn = !DragAccumulatedRot.IsNearlyZero();
 		const bool bDidScale = !DragAccumulatedScale.Equals(FVector::OneVector, 1e-4);
-		const bool bReproject = (bDidMove && !State.bTextureLockTranslation) ||
-			(bDidScale && !State.bTextureLockScale) ||
-			(bDidShiftExtrudeThisDrag && State.bTextureLockComponentEdits);
+		const bool bRigidKeeps = (!bDidMove || State.bTextureLockTranslation) && (!bDidTurn || State.bTextureLockTranslation) &&
+			(!bDidScale || State.bTextureLockScale);
 
-		if (bReproject)
+		TSet<int32> Moved;
+		for (int32 Vid : ActiveDeformer->GetModifiedVertices())
 		{
-			TSet<int32> AffectedTris;
-			for (int32 Vid : ActiveDeformer->GetModifiedVertices())
+			Moved.Add(Vid);
+		}
+		Moved.Append(DragFinTipVerts);
+
+		TMap<int32, bool> GroupAllMoved;
+		for (int32 Vid : Moved)
+		{
+			if (!Mesh.IsVertex(Vid))
 			{
-				if (Mesh.IsVertex(Vid))
-				{
-					Mesh.EnumerateVertexTriangles(Vid, [&](int32 Tid) { AffectedTris.Add(Tid); });
-				}
+				continue;
 			}
-			// With translation lock on, the extruded cap keeps its UVs and only the side strip is re-projected.
-			if (bDidShiftExtrudeThisDrag && State.bTextureLockTranslation)
+			Mesh.EnumerateVertexTriangles(Vid, [&](int32 Tid)
 			{
-				for (auto It = AffectedTris.CreateIterator(); It; ++It)
+				const int32 Gid = Mesh.GetTriangleGroup(Tid);
+				if (GroupAllMoved.Contains(Gid))
 				{
-					if (SelectedGroups.Contains(Mesh.GetTriangleGroup(*It)))
+					return;
+				}
+				bool bAll = true;
+				for (int32 T : DragTopologyCopy.GetGroupFaces(Gid))
+				{
+					const FIndex3i Tri = Mesh.GetTriangle(T);
+					if (!Moved.Contains(Tri.A) || !Moved.Contains(Tri.B) || !Moved.Contains(Tri.C))
 					{
-						It.RemoveCurrent();
+						bAll = false;
+						break;
 					}
 				}
-			}
-			if (AffectedTris.Num() > 0)
+				GroupAllMoved.Add(Gid, bAll);
+			});
+		}
+
+		TArray<int32> Rigid, Bent, Fresh;
+		for (const TPair<int32, bool>& G : GroupAllMoved)
+		{
+			const FAnvilUVFrame* Frame = DragUVFrames.Find(G.Key);
+			const bool bHasFrame = Frame && Frame->bValid;
+			if (G.Value)
 			{
-				TArray<int32> TriArr = AffectedTris.Array();
-				FAnvilMeshOps::ApplyBoxPlanarUVs(Mesh, &TriArr, State.GetUnitsPerUVTile(), DragActorTransform, !State.bTextureLockTranslation);
+				if (!bRigidKeeps)
+				{
+					(bHasFrame ? Rigid : Fresh).Add(G.Key);
+				}
 			}
+			else if (bDidShiftExtrudeThisDrag && !bHasFrame)
+			{
+				Fresh.Add(G.Key);
+			}
+			else if (State.bTextureLockComponentEdits && bHasFrame)
+			{
+				Bent.Add(G.Key);
+			}
+		}
+
+		if (Rigid.Num() > 0)
+		{
+			FAnvilMeshOps::ApplyUVFrames(Mesh, DragUVFrames, Rigid, nullptr);
+		}
+		if (Bent.Num() > 0)
+		{
+			TSet<int32> Fixed;
+			for (int32 Vid : Mesh.VertexIndicesItr())
+			{
+				if (!Moved.Contains(Vid))
+				{
+					Fixed.Add(Vid);
+				}
+			}
+			FAnvilMeshOps::ApplyUVFrames(Mesh, DragUVFrames, Bent, &Fixed);
+		}
+		if (Fresh.Num() > 0)
+		{
+			TArray<int32> FreshTris;
+			FAnvilMeshOps::CollectTrianglesForGroups(Mesh, Fresh, FreshTris);
+			FAnvilMeshOps::ApplyBoxPlanarUVs(Mesh, &FreshTris, State.GetUnitsPerUVTile(), DragActorTransform, !State.bTextureLockTranslation);
 		}
 	}, true, false);
 

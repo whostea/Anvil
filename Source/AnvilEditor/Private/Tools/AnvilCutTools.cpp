@@ -134,7 +134,7 @@ void FAnvilLoopCutTool::Commit()
 		bool bOk = false;
 		Actor->EditAnvilMesh([&](FDynamicMesh3& Mesh)
 		{
-			FGroupTopology Topo(&Mesh, true);
+			FAnvilGroupTopology Topo(&Mesh);
 			bOk = FAnvilMeshOps::InsertLoopCut(Mesh, Topo, TargetEdge, TargetT, NumCuts);
 		}, true, true);
 		return bOk;
@@ -313,7 +313,7 @@ void FAnvilKnifeTool::Click()
 		bool bOk = false;
 		Actor->EditAnvilMesh([&](FDynamicMesh3& Mesh)
 		{
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			bOk = FAnvilMeshOps::CutFaceBetweenPoints(Mesh, Topo, TargetGroup, LocalP0, LocalP1);
 		}, true, true);
 		return bOk;

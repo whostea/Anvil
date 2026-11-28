@@ -40,7 +40,7 @@ namespace AnvilSelfTest
 
 	int32 NumGroups(const FDynamicMesh3& Mesh)
 	{
-		return FGroupTopology(&Mesh, true).Groups.Num();
+		return FAnvilGroupTopology(&Mesh).Groups.Num();
 	}
 
 	/** Structural sanity that every operation must preserve. */
@@ -123,7 +123,7 @@ namespace AnvilSelfTest
 	/** Polygroup whose average normal points along Dir. */
 	int32 FindGroupFacing(const FDynamicMesh3& Mesh, const FVector3d& Dir)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		int32 Best = INDEX_NONE;
 		double BestDot = 0.9;
 		for (const FGroupTopology::FGroup& Group : Topo.Groups)
@@ -197,7 +197,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		}
 
 		const FDynamicMesh3 Box = MakeBox();
-		const FGroupTopology Topo(&Box, true);
+		const FAnvilGroupTopology Topo(&Box);
 		Ctx.Check(Topo.Groups.Num() == 6, TEXT("BuildBox"), FString::Printf(TEXT("%d faces, expected 6"), Topo.Groups.Num()));
 		Ctx.Check(Topo.Edges.Num() == 12, TEXT("BuildBox"), FString::Printf(TEXT("%d edges, expected 12"), Topo.Edges.Num()));
 		Ctx.Check(Topo.Corners.Num() == 8, TEXT("BuildBox"), FString::Printf(TEXT("%d corners, expected 8"), Topo.Corners.Num()));
@@ -254,7 +254,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const FString Name = FString::Printf(TEXT("BevelEdges(segments=%d)"), Segments);
 		FDynamicMesh3 Mesh = MakeBox();
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		const int32 Edge = FindEdgeBetween(Mesh, Topo, Up, Front);
 		Ctx.Check(Edge != INDEX_NONE, Name, TEXT("test setup: edge not found"));
 		const bool bOk = FAnvilMeshOps::BevelEdges(Mesh, Topo, { Edge }, 16.0, Segments, 1.0, Tile);
@@ -265,11 +265,182 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const TCHAR* Name = TEXT("BevelFaces");
 		FDynamicMesh3 Mesh = MakeBox();
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		const bool bOk = FAnvilMeshOps::BevelFaces(Mesh, Topo, { FindGroupFacing(Mesh, Up) }, 16.0, 2, 1.0, Tile);
 		Ctx.Check(bOk, Name, TEXT("returned false"));
 		Validate(Ctx, Name, Mesh, true);
 		Ctx.Check(Volume(Mesh) < BoxVolume, Name, TEXT("volume did not shrink"));
+	}
+
+	// ---------------------------------------------------------------- open borders are straight edges
+	{
+		// Extruding one rim edge of a hole: the new quad has three free sides. Each must be an edge of its own,
+		// so the outer one can be selected (and dragged by Shift+drag) without the two sides.
+		const TCHAR* Name = TEXT("Topology(open border corners)");
+		FDynamicMesh3 Mesh = MakeBox();
+		FAnvilMeshOps::DeleteFaces(Mesh, { FindGroupFacing(Mesh, Up) });
+		const FAnvilGroupTopology Before(&Mesh);
+		int32 RimEdge = INDEX_NONE;
+		for (int32 Eid = 0; Eid < Before.Edges.Num(); ++Eid)
+		{
+			const TArray<int32>& V = Before.Edges[Eid].Span.Vertices;
+			if (Before.IsBoundaryEdge(Eid) && V.Num() == 2 && Mesh.GetVertex(V[0]).Z > 127.0 && Mesh.GetVertex(V[1]).Z > 127.0)
+			{
+				RimEdge = Eid;
+				break;
+			}
+		}
+		Ctx.Check(RimEdge != INDEX_NONE, Name, TEXT("every rim edge of the hole is an edge of its own"));
+		if (RimEdge != INDEX_NONE)
+		{
+			Ctx.Check(FAnvilMeshOps::ExtrudeEdges(Mesh, Before, { RimEdge }, Up * 64.0, Tile), Name, TEXT("rim edge extrude returned false"));
+			const FAnvilGroupTopology After(&Mesh);
+			int32 Outer = 0;
+			for (int32 Eid = 0; Eid < After.Edges.Num(); ++Eid)
+			{
+				const TArray<int32>& V = After.Edges[Eid].Span.Vertices;
+				if (V.Num() == 2 && Mesh.GetVertex(V[0]).Z > 191.0 && Mesh.GetVertex(V[1]).Z > 191.0)
+				{
+					++Outer;
+				}
+			}
+			Ctx.Check(Outer == 1, Name, FString::Printf(TEXT("%d edges run along the top of the extruded quad, expected exactly 1"), Outer));
+		}
+	}
+
+	// ---------------------------------------------------------------- bevel keeps materials, flat faces, texture
+	{
+		const TCHAR* Name = TEXT("BevelEdges(corner)");
+		FDynamicMesh3 Mesh = MakeBox();
+		FDynamicMeshMaterialAttribute* Mat = Mesh.Attributes()->GetMaterialID();
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			Mat->SetValue(Tid, 3);
+		}
+		// Two edges that meet in one corner, like a wall's vertical edge and its top edge.
+		const FAnvilGroupTopology Topo(&Mesh);
+		const int32 E1 = FindEdgeBetween(Mesh, Topo, Up, Front);
+		const int32 E2 = FindEdgeBetween(Mesh, Topo, Front, Right);
+		const int32 FrontGroup = FindGroupFacing(Mesh, Front);
+
+		TMap<int32, FAnvilUVFrame> FramesBefore;
+		FAnvilMeshOps::CaptureUVFrames(Mesh, nullptr, FramesBefore);
+		Ctx.Check(FramesBefore.Contains(FrontGroup) && FramesBefore[FrontGroup].bValid, Name, TEXT("box faces have a plane texture mapping"));
+
+		Ctx.Check(FAnvilMeshOps::BevelEdges(Mesh, Topo, { E1, E2 }, 20.0, 0, 1.0, Tile), Name, TEXT("returned false"));
+		Validate(Ctx, Name, Mesh, true);
+
+		int32 WrongMaterial = 0;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			WrongMaterial += Mat->GetValue(Tid) != 3 ? 1 : 0;
+		}
+		Ctx.Check(WrongMaterial == 0, Name, FString::Printf(TEXT("%d triangles lost the material of the faces they were cut from"), WrongMaterial));
+
+		// Every face is flat: a bent face is an edge you can see but not select.
+		const FAnvilGroupTopology After(&Mesh);
+		int32 Bent = 0;
+		for (const FGroupTopology::FGroup& Group : After.Groups)
+		{
+			const FVector3d N = FAnvilMeshOps::ComputeGroupAverageNormal(Mesh, Group.Triangles);
+			for (int32 Tid : Group.Triangles)
+			{
+				if (Mesh.GetTriNormal(Tid).Dot(N) < 0.999)
+				{
+					++Bent;
+					break;
+				}
+			}
+		}
+		Ctx.Check(Bent == 0, Name, FString::Printf(TEXT("%d faces are not flat"), Bent));
+
+		// The front face got smaller but its texture did not move.
+		TMap<int32, FAnvilUVFrame> FramesAfter;
+		FAnvilMeshOps::CaptureUVFrames(Mesh, nullptr, FramesAfter);
+		if (FramesAfter.Contains(FrontGroup) && FramesBefore.Contains(FrontGroup))
+		{
+			const FAnvilUVFrame& A = FramesBefore[FrontGroup];
+			const FAnvilUVFrame& B = FramesAfter[FrontGroup];
+			const FVector3d Probe(128.0, -40.0, 30.0);   // a point on the front face that the bevel did not touch
+			auto Eval = [](const FAnvilUVFrame& F, const FVector3d& P)
+			{
+				const FVector3d R = P - F.Origin;
+				const FVector3d X(R.Dot(F.AxisX), R.Dot(F.AxisY), 1.0);
+				return FVector2d(X.Dot(F.RowU), X.Dot(F.RowV));
+			};
+			Ctx.Check(B.bValid && (Eval(A, Probe) - Eval(B, Probe)).Length() < 1e-3, Name, TEXT("the texture on the faces next to the bevel stayed where it was"));
+		}
+		else
+		{
+			Ctx.Check(false, Name, TEXT("the front face is still there after the bevel"));
+		}
+	}
+
+	// ---------------------------------------------------------------- texture lock on a bent face
+	{
+		// An unwrapped face (scaled and shifted UVs) whose top edge is pushed out: the texture must keep its size
+		// and stay put along the bottom edge instead of stretching.
+		const TCHAR* Name = TEXT("ApplyUVFrames(hinged face)");
+		FDynamicMesh3 Mesh = MakeBox();
+		const int32 FrontGroup = FindGroupFacing(Mesh, Front);
+		FDynamicMeshUVOverlay* UVs = Mesh.Attributes()->PrimaryUV();
+		TArray<int32> FrontTris;
+		FAnvilMeshOps::CollectTrianglesForGroups(Mesh, { FrontGroup }, FrontTris);
+		TSet<int32> Elems;
+		for (int32 Tid : FrontTris)
+		{
+			const FIndex3i E = UVs->GetTriangle(Tid);
+			Elems.Add(E.A); Elems.Add(E.B); Elems.Add(E.C);
+		}
+		for (int32 E : Elems)
+		{
+			UVs->SetElement(E, UVs->GetElement(E) * 2.f + FVector2f(0.3f, 0.7f));
+		}
+
+		TMap<int32, FAnvilUVFrame> Frames;
+		FAnvilMeshOps::CaptureUVFrames(Mesh, nullptr, Frames);
+		Ctx.Check(Frames.Contains(FrontGroup) && Frames[FrontGroup].bValid, Name, TEXT("a scaled + shifted unwrap is still a plane mapping"));
+
+		// Bottom-front vertex and top-front vertex at the same Y.
+		auto UVAt = [&](const FVector3d& P) -> FVector2f
+		{
+			for (int32 Tid : FrontTris)
+			{
+				const FIndex3i T = Mesh.GetTriangle(Tid);
+				const FIndex3i E = UVs->GetTriangle(Tid);
+				for (int32 j = 0; j < 3; ++j)
+				{
+					if (DistanceSquared(Mesh.GetVertex(T[j]), P) < 1e-4)
+					{
+						return UVs->GetElement(E[j]);
+					}
+				}
+			}
+			return FVector2f(-999.f, -999.f);
+		};
+		const FVector2f BottomBefore = UVAt(FVector3d(128, -128, 0));
+		const FVector2f TopBefore = UVAt(FVector3d(128, -128, 128));
+
+		TSet<int32> Fixed;
+		for (int32 Vid : Mesh.VertexIndicesItr())
+		{
+			FVector3d P = Mesh.GetVertex(Vid);
+			if (P.X > 127.0 && P.Z > 127.0)
+			{
+				Mesh.SetVertex(Vid, P + FVector3d(96.0, 0.0, 0.0));   // push the top edge out: the face tilts
+			}
+			else
+			{
+				Fixed.Add(Vid);
+			}
+		}
+		FAnvilMeshOps::ApplyUVFrames(Mesh, Frames, { FrontGroup }, &Fixed);
+
+		const FVector2f BottomAfter = UVAt(FVector3d(128, -128, 0));
+		const FVector2f TopAfter = UVAt(FVector3d(224, -128, 128));
+		Ctx.Check((BottomAfter - BottomBefore).Length() < 1e-3, Name, TEXT("the texture stays put along the edge that did not move"));
+		const double Ratio = (TopAfter - BottomAfter).Length() / FMath::Max(1e-6, double((TopBefore - BottomBefore).Length()));
+		ExpectNear(Ctx, Name, TEXT("texture length along the tilted face / before (x1000)"), Ratio * 1000.0, FMath::Sqrt(128.0 * 128.0 + 96.0 * 96.0) / 128.0 * 1000.0, 1e-3);
 	}
 
 	// ---------------------------------------------------------------- loop cut
@@ -277,7 +448,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const FString Name = FString::Printf(TEXT("InsertLoopCut(cuts=%d)"), NumCuts);
 		FDynamicMesh3 Mesh = MakeBox();
-		FGroupTopology Topo(&Mesh, true);
+		FAnvilGroupTopology Topo(&Mesh);
 		const int32 Edge = FindEdgeBetween(Mesh, Topo, Up, Front);
 
 		TArray<TPair<FVector3d, FVector3d>> Preview;
@@ -298,11 +469,11 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		const TCHAR* Name = TEXT("DissolveEdges");
 		FDynamicMesh3 Mesh = MakeBox();
 		{
-			FGroupTopology Topo(&Mesh, true);
+			FAnvilGroupTopology Topo(&Mesh);
 			FAnvilMeshOps::InsertLoopCut(Mesh, Topo, FindEdgeBetween(Mesh, Topo, Up, Front), 0.5, 1);
 		}
 		// The loop cut made 4 new edges, each between two halves of an original face: both sides share a normal.
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		TArray<int32> CutEdges;
 		for (int32 Eid = 0; Eid < Topo.Edges.Num(); ++Eid)
 		{
@@ -324,7 +495,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		const TCHAR* Name = TEXT("SubdivideFaces+MergeFaces");
 		FDynamicMesh3 Mesh = MakeBox();
 		{
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			const bool bOk = FAnvilMeshOps::SubdivideFaces(Mesh, Topo, { FindGroupFacing(Mesh, Up) }, 1, 1, Tile);
 			Ctx.Check(bOk, Name, TEXT("subdivide returned false"));
 		}
@@ -334,7 +505,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 
 		TArray<int32> TopCells;
 		{
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			for (const FGroupTopology::FGroup& Group : Topo.Groups)
 			{
 				if (FAnvilMeshOps::ComputeGroupAverageNormal(Mesh, Group.Triangles).Dot(Up) > 0.99)
@@ -354,7 +525,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const TCHAR* Name = TEXT("ConnectElements(edges)");
 		FDynamicMesh3 Mesh = MakeBox();
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		TSet<int32> Edges;
 		Edges.Add(FindEdgeBetween(Mesh, Topo, Up, Front));
 		Edges.Add(FindEdgeBetween(Mesh, Topo, Up, Back));
@@ -366,7 +537,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const TCHAR* Name = TEXT("ConnectElements(corners)");
 		FDynamicMesh3 Mesh = MakeBox();
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		// The two diagonal corners of the top face.
 		TSet<int32> Corners;
 		for (int32 Cid = 0; Cid < Topo.Corners.Num(); ++Cid)
@@ -386,7 +557,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const TCHAR* Name = TEXT("CutFaceBetweenPoints");
 		FDynamicMesh3 Mesh = MakeBox();
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		// Middle of the +X border of the top face to the middle of its -X border.
 		const bool bOk = FAnvilMeshOps::CutFaceBetweenPoints(Mesh, Topo, FindGroupFacing(Mesh, Up), FVector3d(128, 0, 128), FVector3d(-128, 0, 128));
 		Ctx.Check(bOk, Name, TEXT("returned false"));
@@ -450,7 +621,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		const TCHAR* Name = TEXT("ExtrudeEdges");
 		FDynamicMesh3 Mesh = MakeBox();
 		FAnvilMeshOps::DeleteFaces(Mesh, { FindGroupFacing(Mesh, Up) });
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		TArray<int32> OpenEdges;
 		for (int32 Eid = 0; Eid < Topo.Edges.Num(); ++Eid)
 		{
@@ -522,7 +693,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		}
 
 		// Face of the first box at X = 128 facing +X, face of the second box at X = 256 facing -X.
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		int32 FaceA = INDEX_NONE, FaceB = INDEX_NONE;
 		for (const FGroupTopology::FGroup& Group : Topo.Groups)
 		{
@@ -554,7 +725,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const TCHAR* Name = TEXT("Loops and rings");
 		const FDynamicMesh3 Mesh = MakeBox();
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		const int32 Edge = FindEdgeBetween(Mesh, Topo, Up, Front);
 
 		TSet<int32> Loop, Ring, FaceLoop, Coplanar;
@@ -581,7 +752,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 	{
 		const TCHAR* Name = TEXT("PickFace");
 		const FDynamicMesh3 Mesh = MakeBox();
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		// Rotated, non-uniformly scaled, translated actor: the pick must agree with the transformed geometry.
 		const FTransform Xform(FRotator(0, 90, 0), FVector(1000, 2000, 300), FVector(2, 1, 0.5));
 		const FVector WorldTopCenter = Xform.TransformPosition(FVector(0, 0, 128));
@@ -638,7 +809,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		{
 			const TCHAR* Name = TEXT("UnwrapSquare");
 			FDynamicMesh3 Mesh = MakeBox();
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			const TArray<int32> Groups = { FindGroupFacing(Mesh, Front) };
 			Ctx.Check(FAnvilMeshOps::UnwrapSquare(Mesh, Topo, Groups, Tile), Name, TEXT("returned false"));
 			Validate(Ctx, Name, Mesh, true);
@@ -649,7 +820,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		{
 			const TCHAR* Name = TEXT("UnwrapFollowQuads");
 			FDynamicMesh3 Mesh = MakeBox();
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			// The four side faces form a quad strip 4 x 256 long and 128 tall.
 			const TArray<int32> Groups = { FindGroupFacing(Mesh, Front), FindGroupFacing(Mesh, Right), FindGroupFacing(Mesh, Back), FindGroupFacing(Mesh, Left) };
 			Ctx.Check(FAnvilMeshOps::UnwrapFollowQuads(Mesh, Topo, Groups, Groups[0], EAnvilFollowQuadsSpacing::Length, Tile), Name, TEXT("returned false"));
@@ -706,7 +877,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 			Validate(Ctx, TEXT("Chain: extrude inwards"), Mesh, true);
 		}
 		{
-			FGroupTopology Topo(&Mesh, true);
+			FAnvilGroupTopology Topo(&Mesh);
 			const int32 Edge = FindEdgeBetween(Mesh, Topo, Front, Down);
 			if (Edge != INDEX_NONE)
 			{
@@ -717,7 +888,7 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		FAnvilMeshOps::ClipMeshByPlane(Mesh, nullptr, FVector3d(16, 0, 0), FVector3d(1, 1, 0).GetSafeNormal(), EAnvilClipKeepMode::Front, true, Tile);
 		Validate(Ctx, TEXT("Chain: clip"), Mesh, true);
 		{
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			TArray<int32> AllGroups;
 			for (const FGroupTopology::FGroup& Group : Topo.Groups) AllGroups.Add(Group.GroupID);
 			FAnvilMeshOps::ApplyGroupPlanarUVs(Mesh, AllGroups, Tile);

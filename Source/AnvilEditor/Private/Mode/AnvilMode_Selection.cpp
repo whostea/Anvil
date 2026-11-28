@@ -113,6 +113,94 @@ void UAnvilEditorMode::ClearElementSelection()
 	OnSelectionChanged();
 }
 
+FAnvilSelectionKeys UAnvilEditorMode::CaptureSelectionKeys() const
+{
+	FAnvilSelectionKeys Keys;
+	AAnvilMeshActor* Actor = ActiveActor.Get();
+	const FDynamicMesh3* Mesh = Actor ? Actor->GetAnvilMesh() : nullptr;
+	if (!Mesh)
+	{
+		return Keys;
+	}
+	const FGroupTopology& Topo = Actor->GetGroupTopology();
+	for (int32 Eid : SelectedEdges)
+	{
+		if (Topo.Edges.IsValidIndex(Eid) && Topo.Edges[Eid].Span.Vertices.Num() >= 2)
+		{
+			const TArray<int32>& V = Topo.Edges[Eid].Span.Vertices;
+			Keys.Edges.Emplace(Mesh->GetVertex(V[0]), Mesh->GetVertex(V.Last()));
+		}
+	}
+	for (int32 Cid : SelectedCorners)
+	{
+		if (Topo.Corners.IsValidIndex(Cid))
+		{
+			Keys.Corners.Add(Mesh->GetVertex(Topo.GetCornerVertexID(Cid)));
+		}
+	}
+	return Keys;
+}
+
+TArray<int32> UAnvilEditorMode::FindEdgesByEndpoints(const TArray<TPair<FVector3d, FVector3d>>& Endpoints) const
+{
+	TArray<int32> Out;
+	AAnvilMeshActor* Actor = ActiveActor.Get();
+	const FDynamicMesh3* Mesh = Actor ? Actor->GetAnvilMesh() : nullptr;
+	if (!Mesh || Endpoints.Num() == 0)
+	{
+		return Out;
+	}
+	const double TolSq = 1e-4;
+	const FGroupTopology& Topo = Actor->GetGroupTopology();
+	for (int32 Eid = 0; Eid < Topo.Edges.Num(); ++Eid)
+	{
+		const TArray<int32>& V = Topo.Edges[Eid].Span.Vertices;
+		if (V.Num() < 2)
+		{
+			continue;
+		}
+		const FVector3d A = Mesh->GetVertex(V[0]);
+		const FVector3d B = Mesh->GetVertex(V.Last());
+		for (const TPair<FVector3d, FVector3d>& E : Endpoints)
+		{
+			if ((DistanceSquared(A, E.Key) < TolSq && DistanceSquared(B, E.Value) < TolSq) ||
+				(DistanceSquared(A, E.Value) < TolSq && DistanceSquared(B, E.Key) < TolSq))
+			{
+				Out.Add(Eid);
+				break;
+			}
+		}
+	}
+	return Out;
+}
+
+void UAnvilEditorMode::RestoreSelectionFromKeys(const FAnvilSelectionKeys& Keys)
+{
+	AAnvilMeshActor* Actor = ActiveActor.Get();
+	const FDynamicMesh3* Mesh = Actor ? Actor->GetAnvilMesh() : nullptr;
+	if (!Mesh)
+	{
+		return;
+	}
+	SelectedEdges = TSet<int32>(FindEdgesByEndpoints(Keys.Edges));
+
+	SelectedCorners.Reset();
+	const FGroupTopology& Topo = Actor->GetGroupTopology();
+	for (int32 Cid = 0; Cid < Topo.Corners.Num() && Keys.Corners.Num() > 0; ++Cid)
+	{
+		const FVector3d P = Mesh->GetVertex(Topo.GetCornerVertexID(Cid));
+		for (const FVector3d& K : Keys.Corners)
+		{
+			if (DistanceSquared(P, K) < 1e-4)
+			{
+				SelectedCorners.Add(Cid);
+				break;
+			}
+		}
+	}
+	ValidateSelection();
+}
+
 void UAnvilEditorMode::ValidateSelection()
 {
 	AAnvilMeshActor* Actor = ActiveActor.Get();

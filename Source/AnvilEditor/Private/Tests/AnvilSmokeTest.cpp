@@ -294,6 +294,30 @@ namespace AnvilSmokeTest
 				}
 			}
 			Check(OpenEdges.Num() == 4, TEXT("the hole has 4 open edges"));
+
+			// Extruding one rim edge adds one face and leaves exactly its new outer edge selected (the two free
+			// sides of the new face are edges of their own, not glued to it).
+			{
+				Mode->SetEdgeSelection({ OpenEdges[0] });
+				const UE::Geometry::FDynamicMesh3& M0 = *Box->GetAnvilMesh();
+				const TArray<int32>& Span0 = Topo.GetGroupEdgeVertices(OpenEdges[0]);
+				const double MidZ0 = 0.5 * (M0.GetVertex(Span0[0]).Z + M0.GetVertex(Span0.Last()).Z);
+				const int32 FacesBeforeRim = FaceCount(Box);
+				Commands->ExecuteAction(C.ActionExtrude.ToSharedRef());
+				Check(FaceCount(Box) == FacesBeforeRim + 1, TEXT("extruding a rim edge adds one face"));
+				Check(Mode->GetSelectedEdges().Num() == 1, TEXT("...and selects exactly one edge"));
+				if (Mode->GetSelectedEdges().Num() == 1)
+				{
+					const UE::Geometry::FGroupTopology& T1 = Box->GetGroupTopology();
+					const UE::Geometry::FDynamicMesh3& M1 = *Box->GetAnvilMesh();
+					const TArray<int32>& Span1 = T1.GetGroupEdgeVertices(*Mode->GetSelectedEdges().CreateConstIterator());
+					Check(Span1.Num() == 2, TEXT("...a straight edge, not the three free sides glued together"));
+					const double MidZ1 = 0.5 * (M1.GetVertex(Span1[0]).Z + M1.GetVertex(Span1.Last()).Z);
+					Check(MidZ1 > MidZ0 + 1.0, TEXT("...the new outer edge, out where the extrude ended"));
+				}
+				GEditor->UndoTransaction();
+				Check(FaceCount(Box) == FacesBeforeRim, TEXT("undo removes the extruded rim face"));
+			}
 			Mode->SetEdgeSelection(OpenEdges);
 			Check(Commands->CanExecuteAction(C.ActionFill.ToSharedRef()), TEXT("Fill is available with the hole's edges selected"));
 			Commands->ExecuteAction(C.ActionFill.ToSharedRef());

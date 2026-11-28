@@ -58,6 +58,9 @@ bool UAnvilEditorMode::RunMeshAction(const FText& Description, TFunctionRef<bool
 		return false;
 	}
 
+	// Element ids are renumbered by the edit: find the selected edges / vertices again by position afterwards.
+	const FAnvilSelectionKeys Keys = CaptureSelectionKeys();
+
 	const bool bDone = ExecuteWithUndo(Description, Actor, [&]()
 	{
 		bool bOk = false;
@@ -68,7 +71,11 @@ bool UAnvilEditorMode::RunMeshAction(const FText& Description, TFunctionRef<bool
 		return bOk;
 	});
 
-	if (!bDone)
+	if (bDone)
+	{
+		RestoreSelectionFromKeys(Keys);
+	}
+	else
 	{
 		Notify(FText::Format(LOCTEXT("ActionFailed", "{0}: not possible on this selection"), Description));
 	}
@@ -111,9 +118,11 @@ void UAnvilEditorMode::ActionExtrude()
 	else if (State.SelectMode == EAnvilSelectMode::Edge && SelectedEdges.Num() > 0)
 	{
 		const TArray<int32> Edges = SelectedEdges.Array();
-		RunMeshAction(LOCTEXT("ExtrudeEdges", "Extrude Edges"), [&](FDynamicMesh3& Mesh)
+		const FAnvilSelectionKeys Before = CaptureSelectionKeys();
+		FVector3d Applied = FVector3d::Zero();
+		const bool bDone = RunMeshAction(LOCTEXT("ExtrudeEdges", "Extrude Edges"), [&](FDynamicMesh3& Mesh)
 		{
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 
 			// Open edges continue their face: push them outwards in the plane of the face they border.
 			FVector3d Dir = FVector3d::Zero();
@@ -163,8 +172,23 @@ void UAnvilEditorMode::ActionExtrude()
 			{
 				Dir = FVector3d::UnitZ();
 			}
-			return FAnvilMeshOps::ExtrudeEdges(Mesh, Topo, Edges, Dir * LocalDistance, State.GetUnitsPerUVTile());
+			Applied = Dir * LocalDistance;
+			return FAnvilMeshOps::ExtrudeEdges(Mesh, Topo, Edges, Applied, State.GetUnitsPerUVTile());
 		});
+		if (bDone)
+		{
+			// Keep extruding from where it ended, like Blender: the new outer edges become the selection.
+			TArray<TPair<FVector3d, FVector3d>> Outer;
+			for (const TPair<FVector3d, FVector3d>& E : Before.Edges)
+			{
+				Outer.Emplace(E.Key + Applied, E.Value + Applied);
+			}
+			const TArray<int32> NewEdges = FindEdgesByEndpoints(Outer);
+			if (NewEdges.Num() > 0)
+			{
+				SetEdgeSelection(NewEdges);
+			}
+		}
 	}
 	else
 	{
@@ -201,7 +225,7 @@ void UAnvilEditorMode::ActionBevel(double Width, int32 Segments, double Roundnes
 	}
 	RunMeshAction(LOCTEXT("Bevel", "Bevel"), [&](FDynamicMesh3& Mesh)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		return Edges.Num() > 0
 			? FAnvilMeshOps::BevelEdges(Mesh, Topo, Edges, Width, Segments, Roundness, State.GetUnitsPerUVTile())
 			: FAnvilMeshOps::BevelFaces(Mesh, Topo, Groups, Width, Segments, Roundness, State.GetUnitsPerUVTile());
@@ -217,7 +241,7 @@ void UAnvilEditorMode::ActionConnect()
 	}
 	RunMeshAction(LOCTEXT("Connect", "Connect"), [&](FDynamicMesh3& Mesh)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		return FAnvilMeshOps::ConnectElements(Mesh, Topo, SelectedCorners, SelectedEdges);
 	});
 }
@@ -231,7 +255,7 @@ void UAnvilEditorMode::ActionDissolve()
 		const TArray<int32> Edges = SelectedEdges.Array();
 		if (RunMeshAction(LOCTEXT("DissolveEdges", "Dissolve Edges"), [&](FDynamicMesh3& Mesh)
 		{
-			const FGroupTopology Topo(&Mesh, true);
+			const FAnvilGroupTopology Topo(&Mesh);
 			return FAnvilMeshOps::DissolveEdges(Mesh, Topo, Edges);
 		}))
 		{
@@ -478,7 +502,7 @@ void UAnvilEditorMode::ActionBridge()
 	const TArray<int32> Pair = SelectedGroups.Array();
 	if (RunMeshAction(LOCTEXT("Bridge", "Bridge Faces"), [&](FDynamicMesh3& Mesh)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		return FAnvilMeshOps::BridgeTwoFaces(Mesh, Topo, Pair[0], Pair[1], FAnvilEditorState::Get().GetUnitsPerUVTile());
 	}))
 	{
@@ -510,7 +534,7 @@ void UAnvilEditorMode::ActionSubdivide()
 	const TArray<int32> Groups = SelectedGroups.Array();
 	if (RunMeshAction(LOCTEXT("Subdivide", "Subdivide Faces"), [&](FDynamicMesh3& Mesh)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		return FAnvilMeshOps::SubdivideFaces(Mesh, Topo, Groups, State.SubdivideCutsX, State.SubdivideCutsY, State.GetUnitsPerUVTile());
 	}))
 	{
@@ -890,7 +914,7 @@ void UAnvilEditorMode::ActionUnwrapSquare()
 	const TArray<int32> Groups = SelectedGroups.Array();
 	RunMeshAction(LOCTEXT("SquareUV", "Square UV"), [&](FDynamicMesh3& Mesh)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		return FAnvilMeshOps::UnwrapSquare(Mesh, Topo, Groups, FAnvilEditorState::Get().GetUnitsPerUVTile());
 	}, false, false);
 }
@@ -906,7 +930,7 @@ void UAnvilEditorMode::ActionUnwrapFollowQuads()
 	const int32 Seed = SelectedGroups.Contains(LastSelectedGroup) ? LastSelectedGroup : Groups[0];
 	RunMeshAction(LOCTEXT("FollowQuadsUV", "Follow Quads UV"), [&](FDynamicMesh3& Mesh)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		return FAnvilMeshOps::UnwrapFollowQuads(Mesh, Topo, Groups, Seed, State.FollowQuadsSpacing, State.GetUnitsPerUVTile());
 	}, false, false);
 }

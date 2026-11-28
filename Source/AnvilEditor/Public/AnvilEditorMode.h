@@ -7,6 +7,7 @@
 #include "GroupTopology.h"
 #include "Operations/GroupTopologyDeformer.h"
 #include "AnvilMeshActor.h"
+#include "AnvilMeshOps.h"
 #include "AnvilSettings.h"
 #include "AnvilTool.h"
 #include "AnvilEditorMode.generated.h"
@@ -28,6 +29,17 @@ class FMenuBuilder;
  *   AnvilMode_Actions.cpp    mesh / UV / material / static-mesh actions
  * Interactive tools live in Private/Tools, one FAnvilTool subclass each.
  */
+/**
+ * Edge and vertex selections are indices into the brush topology, which is rebuilt (and renumbered) by every
+ * operation. This remembers them by where they are, so a selection can be found again after an edit instead of
+ * ending up on whatever element got the old number.
+ */
+struct FAnvilSelectionKeys
+{
+	TArray<TPair<FVector3d, FVector3d>> Edges;
+	TArray<FVector3d> Corners;
+};
+
 UCLASS(Transient)
 class ANVILEDITOR_API UAnvilEditorMode : public UBaseLegacyWidgetEdMode, public ILegacyEdModeSelectInterface
 {
@@ -104,6 +116,11 @@ public:
 	void ClearElementSelection();
 	/** Drop ids that no longer exist in the active brush topology. */
 	void ValidateSelection();
+	FAnvilSelectionKeys CaptureSelectionKeys() const;
+	/** Re-select the edges / vertices of Keys in the current topology; the ones that no longer exist are dropped. */
+	void RestoreSelectionFromKeys(const FAnvilSelectionKeys& Keys);
+	/** Group edges of the active brush whose ends sit at the given points (either way round). */
+	TArray<int32> FindEdgesByEndpoints(const TArray<TPair<FVector3d, FVector3d>>& Endpoints) const;
 	/** World box around the selected elements of the active brush (around the whole brush in Object mode). */
 	bool GetSelectionWorldBounds(FBox& OutBox) const;
 
@@ -280,6 +297,8 @@ private:
 	FVector DragSnapNormal = FVector::UpVector;
 	/** Outer vertices of fins grown by Shift+dragging closed edges; the drag moves them directly. */
 	TArray<int32> DragFinTipVerts;
+	/** How every face of DragBaseMeshCopy is textured, so faces the drag bends keep their texture in place. */
+	TMap<int32, FAnvilUVFrame> DragUVFrames;
 	/** The drag moves nothing but fin tips (the deformer has no handles). */
 	bool bDragFinOnly = false;
 

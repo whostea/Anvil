@@ -1269,3 +1269,256 @@ bool FAnvilMeshOps::GatherGroupUVData(
 	}
 	return true;
 }
+
+// =========================================================================
+// Texture lock: plane mappings captured before an edit and re-applied after
+// =========================================================================
+
+namespace AnvilUVFrameLocal
+{
+	/** Triangles of each group, for the groups in OnlyGroups (all groups when null). */
+	TMap<int32, TArray<int32>> BucketTriangles(const FDynamicMesh3& Mesh, const TArray<int32>* OnlyGroups)
+	{
+		TSet<int32> Wanted;
+		if (OnlyGroups)
+		{
+			Wanted.Append(*OnlyGroups);
+		}
+		TMap<int32, TArray<int32>> Out;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			const int32 Gid = Mesh.GetTriangleGroup(Tid);
+			if (!OnlyGroups || Wanted.Contains(Gid))
+			{
+				Out.FindOrAdd(Gid).Add(Tid);
+			}
+		}
+		return Out;
+	}
+
+	double Det3(const double A[3][3])
+	{
+		return A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1])
+			- A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0])
+			+ A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+	}
+
+	/** Solves the 3x3 system M x = B (Cramer). False when M is singular. */
+	bool Solve3(const double M[3][3], const FVector3d& B, FVector3d& X)
+	{
+		const double D = Det3(M);
+		if (FMath::Abs(D) < 1e-12)
+		{
+			return false;
+		}
+		for (int32 Col = 0; Col < 3; ++Col)
+		{
+			double T[3][3];
+			for (int32 r = 0; r < 3; ++r)
+			{
+				for (int32 c = 0; c < 3; ++c)
+				{
+					T[r][c] = (c == Col) ? B[r] : M[r][c];
+				}
+			}
+			X[Col] = Det3(T) / D;
+		}
+		return true;
+	}
+}
+
+void FAnvilMeshOps::CaptureUVFrames(const FDynamicMesh3& Mesh, const TArray<int32>* OnlyGroups, TMap<int32, FAnvilUVFrame>& OutFrames)
+{
+	OutFrames.Reset();
+	const FDynamicMeshUVOverlay* UVs = Mesh.HasAttributes() ? Mesh.Attributes()->PrimaryUV() : nullptr;
+	if (!UVs)
+	{
+		return;
+	}
+
+	for (const TPair<int32, TArray<int32>>& Pair : AnvilUVFrameLocal::BucketTriangles(Mesh, OnlyGroups))
+	{
+		FAnvilUVFrame& Frame = OutFrames.Add(Pair.Key);
+
+		// Samples: one per UV element (a vertex on a seam inside the face gives two).
+		TArray<TPair<FVector3d, FVector2f>> Samples;
+		TSet<int32> SeenElements;
+		FVector3d Sum = FVector3d::Zero();
+		for (int32 Tid : Pair.Value)
+		{
+			if (!UVs->IsSetTriangle(Tid))
+			{
+				continue;
+			}
+			const FIndex3i Tri = Mesh.GetTriangle(Tid);
+			const FIndex3i Elems = UVs->GetTriangle(Tid);
+			for (int32 j = 0; j < 3; ++j)
+			{
+				if (!SeenElements.Contains(Elems[j]))
+				{
+					SeenElements.Add(Elems[j]);
+					Samples.Emplace(Mesh.GetVertex(Tri[j]), UVs->GetElement(Elems[j]));
+					Sum += Mesh.GetVertex(Tri[j]);
+				}
+			}
+		}
+		if (Samples.Num() < 3)
+		{
+			continue;
+		}
+
+		Frame.Origin = Sum / double(Samples.Num());
+		Frame.Normal = ComputeGroupAverageNormal(Mesh, Pair.Value);
+		GetOrthonormalBasisForNormal(Frame.Normal, Frame.AxisX, Frame.AxisY);
+
+		// Least squares: [x y 1] . Row = uv, for U and V separately.
+		double M[3][3] = {};
+		FVector3d BU = FVector3d::Zero();
+		FVector3d BV = FVector3d::Zero();
+		FBox2f UVBox(ForceInit);
+		for (const TPair<FVector3d, FVector2f>& S : Samples)
+		{
+			const FVector3d Rel = S.Key - Frame.Origin;
+			const double P[3] = { Rel.Dot(Frame.AxisX), Rel.Dot(Frame.AxisY), 1.0 };
+			for (int32 r = 0; r < 3; ++r)
+			{
+				for (int32 c = 0; c < 3; ++c)
+				{
+					M[r][c] += P[r] * P[c];
+				}
+				BU[r] += P[r] * S.Value.X;
+				BV[r] += P[r] * S.Value.Y;
+			}
+			UVBox += S.Value;
+		}
+		if (!AnvilUVFrameLocal::Solve3(M, BU, Frame.RowU) || !AnvilUVFrameLocal::Solve3(M, BV, Frame.RowV))
+		{
+			continue;
+		}
+
+		// Valid only if the plane reproduces every UV: a bent unwrap is left to stretch instead of being replaced.
+		const double Tol = 1e-3 * FMath::Max(1.0, double(UVBox.GetSize().GetMax()));
+		bool bFits = true;
+		for (const TPair<FVector3d, FVector2f>& S : Samples)
+		{
+			const FVector3d Rel = S.Key - Frame.Origin;
+			const FVector3d P(Rel.Dot(Frame.AxisX), Rel.Dot(Frame.AxisY), 1.0);
+			if (FMath::Abs(P.Dot(Frame.RowU) - S.Value.X) > Tol || FMath::Abs(P.Dot(Frame.RowV) - S.Value.Y) > Tol)
+			{
+				bFits = false;
+				break;
+			}
+		}
+		Frame.bValid = bFits;
+	}
+}
+
+void FAnvilMeshOps::ApplyUVFrames(FDynamicMesh3& Mesh, const TMap<int32, FAnvilUVFrame>& Frames, const TArray<int32>& Groups, const TSet<int32>* FixedVertices)
+{
+	AAnvilMeshActor::EnsureMeshAttributes(Mesh);
+	FDynamicMeshUVOverlay* UVs = Mesh.Attributes()->PrimaryUV();
+	if (!UVs || Groups.Num() == 0)
+	{
+		return;
+	}
+
+	for (const TPair<int32, TArray<int32>>& Pair : AnvilUVFrameLocal::BucketTriangles(Mesh, &Groups))
+	{
+		const FAnvilUVFrame* Frame = Frames.Find(Pair.Key);
+		if (!Frame || !Frame->bValid)
+		{
+			continue;
+		}
+
+		// The face may have tilted: turn its new positions back into the old plane before evaluating, around the
+		// part of the face that stayed put (or its middle when all of it moved).
+		TSet<int32> Verts;
+		for (int32 Tid : Pair.Value)
+		{
+			const FIndex3i Tri = Mesh.GetTriangle(Tid);
+			Verts.Add(Tri.A);
+			Verts.Add(Tri.B);
+			Verts.Add(Tri.C);
+		}
+		FVector3d FixedSum = FVector3d::Zero();
+		FVector3d AllSum = FVector3d::Zero();
+		int32 NumFixed = 0;
+		for (int32 Vid : Verts)
+		{
+			AllSum += Mesh.GetVertex(Vid);
+			if (FixedVertices && FixedVertices->Contains(Vid))
+			{
+				FixedSum += Mesh.GetVertex(Vid);
+				++NumFixed;
+			}
+		}
+		const FVector3d Pivot = NumFixed > 0 ? FixedSum / double(NumFixed) : AllSum / double(FMath::Max(1, Verts.Num()));
+
+		const FVector3d NewNormal = ComputeGroupAverageNormal(Mesh, Pair.Value);
+		const FQuat Unturn = (NewNormal.SquaredLength() > 0.5 && Frame->Normal.SquaredLength() > 0.5)
+			? FQuat::FindBetweenNormals(NewNormal, Frame->Normal)
+			: FQuat::Identity;
+
+		TMap<int32, int32> VertToElem;
+		for (int32 Tid : Pair.Value)
+		{
+			const FIndex3i Tri = Mesh.GetTriangle(Tid);
+			FIndex3i TriUV;
+			for (int32 j = 0; j < 3; ++j)
+			{
+				if (const int32* Found = VertToElem.Find(Tri[j]))
+				{
+					TriUV[j] = *Found;
+					continue;
+				}
+				const FVector3d P = Pivot + Unturn.RotateVector(Mesh.GetVertex(Tri[j]) - Pivot);
+				const FVector3d Rel = P - Frame->Origin;
+				const FVector3d X(Rel.Dot(Frame->AxisX), Rel.Dot(Frame->AxisY), 1.0);
+				const int32 Elem = UVs->AppendElement(FVector2f(float(X.Dot(Frame->RowU)), float(X.Dot(Frame->RowV))));
+				VertToElem.Add(Tri[j], Elem);
+				TriUV[j] = Elem;
+			}
+			UVs->SetTriangle(Tid, TriUV);
+		}
+	}
+}
+
+void FAnvilMeshOps::SplitNonPlanarGroups(FDynamicMesh3& Mesh, const TArray<int32>& Groups, double AngleToleranceDeg)
+{
+	const double CosTol = FMath::Cos(FMath::DegreesToRadians(AngleToleranceDeg));
+	for (const TPair<int32, TArray<int32>>& Pair : AnvilUVFrameLocal::BucketTriangles(Mesh, &Groups))
+	{
+		const int32 Gid = Pair.Key;
+		FMeshConnectedComponents Components(&Mesh);
+		Components.FindConnectedTriangles(Pair.Value, [&](int32 T0, int32 T1)
+		{
+			return Mesh.GetTriangleGroup(T0) == Gid && Mesh.GetTriangleGroup(T1) == Gid &&
+				Mesh.GetTriNormal(T0).Dot(Mesh.GetTriNormal(T1)) >= CosTol;
+		});
+		if (Components.Num() < 2)
+		{
+			continue;
+		}
+		// The biggest piece keeps the id, so a selection of the face keeps pointing at its main part.
+		int32 Keep = 0;
+		for (int32 c = 1; c < Components.Num(); ++c)
+		{
+			if (Components[c].Indices.Num() > Components[Keep].Indices.Num())
+			{
+				Keep = c;
+			}
+		}
+		for (int32 c = 0; c < Components.Num(); ++c)
+		{
+			if (c == Keep)
+			{
+				continue;
+			}
+			const int32 NewGroup = Mesh.AllocateTriangleGroup();
+			for (int32 Tid : Components[c].Indices)
+			{
+				Mesh.SetTriangleGroup(Tid, NewGroup);
+			}
+		}
+	}
+}

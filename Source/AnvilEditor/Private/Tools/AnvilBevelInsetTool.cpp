@@ -89,7 +89,7 @@ void FAnvilBevelInsetTool::ApplyPreview()
 	}
 	Target->EditAnvilMesh([&](FDynamicMesh3& Mesh)
 	{
-		const FGroupTopology Topo(&Mesh, true);
+		const FAnvilGroupTopology Topo(&Mesh);
 		if (!bIsBevel)
 		{
 			TArray<int32> Inner;

@@ -237,6 +237,56 @@ namespace AnvilMeshInternal
 		}
 	}
 
+	/**
+	 * After a bevel: the new faces take the material of the faces they were cut from, nothing ends up bent
+	 * (a bent face is a crease you can see but cannot select), the old faces keep their texture where it was
+	 * and only the new faces get a fresh projection.
+	 */
+	static void FinishBevel(FDynamicMesh3& Mesh, const TMap<int32, FAnvilUVFrame>& Frames, const TArray<int32>& NewTris, double UnitsPerUVTile)
+	{
+		InheritMaterialFromNeighbours(Mesh, NewTris);
+
+		TSet<int32> Touched;
+		for (int32 Tid : NewTris)
+		{
+			if (Mesh.IsTriangle(Tid))
+			{
+				Touched.Add(Mesh.GetTriangleGroup(Tid));
+				const FIndex3i Nbrs = Mesh.GetTriNeighbourTris(Tid);
+				for (int32 j = 0; j < 3; ++j)
+				{
+					if (Nbrs[j] != IndexConstants::InvalidID)
+					{
+						Touched.Add(Mesh.GetTriangleGroup(Nbrs[j]));
+					}
+				}
+			}
+		}
+		FAnvilMeshOps::SplitNonPlanarGroups(Mesh, Touched.Array());
+
+		TArray<int32> OldGroups;
+		Frames.GetKeys(OldGroups);
+		FAnvilMeshOps::ApplyUVFrames(Mesh, Frames, OldGroups, nullptr);
+
+		TArray<int32> Fresh;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			const FAnvilUVFrame* Frame = Frames.Find(Mesh.GetTriangleGroup(Tid));
+			if (!Frame || !Frame->bValid)
+			{
+				// A new face, or a piece split off an old one.
+				if (!Frame || NewTris.Contains(Tid))
+				{
+					Fresh.Add(Tid);
+				}
+			}
+		}
+		if (Fresh.Num() > 0)
+		{
+			FAnvilMeshOps::ApplyBoxPlanarUVs(Mesh, &Fresh, UnitsPerUVTile, FTransform::Identity, false);
+		}
+	}
+
 	// Split ONE polygroup along a plane. Only edges of that group's triangles are split. One of the resulting pieces keeps
 	// GroupID, every other piece gets a freshly allocated group, and neighbouring faces keep their group IDs (they only gain
 	// vertices on the shared border so the mesh stays manifold). Existing UVs / material IDs are preserved by the edge splits.
@@ -1966,6 +2016,10 @@ bool FAnvilMeshOps::BevelEdges(
 	Bevel.MaterialIDMode = FMeshBevel::EMaterialIDMode::InferMaterialID;
 	Bevel.InitializeFromGroupTopologyEdges(Mesh, Topology, ValidEdgeIDs);
 
+	// The faces next to the bevel shrink: remember how they are textured so the texture stays put on them.
+	TMap<int32, FAnvilUVFrame> Frames;
+	FAnvilMeshOps::CaptureUVFrames(Mesh, nullptr, Frames);
+
 	// A failed bevel can leave the mesh half un-stitched, and callers do not roll back on false
 	FDynamicMesh3 Backup(Mesh);
 	if (!Bevel.Apply(Mesh, nullptr))
@@ -1974,10 +2028,7 @@ bool FAnvilMeshOps::BevelEdges(
 		return false;
 	}
 
-	if (Bevel.NewTriangles.Num() > 0)
-	{
-		ApplyBoxPlanarUVs(Mesh, &Bevel.NewTriangles, UnitsPerUVTile, FTransform::Identity, false);
-	}
+	AnvilMeshInternal::FinishBevel(Mesh, Frames, Bevel.NewTriangles, UnitsPerUVTile);
 	return true;
 }
 
@@ -2014,6 +2065,10 @@ bool FAnvilMeshOps::BevelFaces(
 		return false;
 	}
 
+	// The faces next to the bevel shrink: remember how they are textured so the texture stays put on them.
+	TMap<int32, FAnvilUVFrame> Frames;
+	FAnvilMeshOps::CaptureUVFrames(Mesh, nullptr, Frames);
+
 	// A failed bevel can leave the mesh half un-stitched, and callers do not roll back on false
 	FDynamicMesh3 Backup(Mesh);
 	if (!Bevel.Apply(Mesh, nullptr))
@@ -2022,10 +2077,7 @@ bool FAnvilMeshOps::BevelFaces(
 		return false;
 	}
 
-	if (Bevel.NewTriangles.Num() > 0)
-	{
-		ApplyBoxPlanarUVs(Mesh, &Bevel.NewTriangles, UnitsPerUVTile, FTransform::Identity, false);
-	}
+	AnvilMeshInternal::FinishBevel(Mesh, Frames, Bevel.NewTriangles, UnitsPerUVTile);
 	return true;
 }
 

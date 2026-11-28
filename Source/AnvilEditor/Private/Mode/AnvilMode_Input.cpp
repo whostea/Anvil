@@ -333,6 +333,12 @@ bool UAnvilEditorMode::InputKey(FEditorViewportClient* ViewportClient, FViewport
 	// material paint (Alt) / pick (Shift), and only when the cursor is actually on a brush face.
 	if (Key == EKeys::RightMouseButton)
 	{
+		// RMB over a gizmo handle is camera navigation, not a drag of the handle (the engine would turn it
+		// into a rotation of the selection).
+		if (Event == IE_Pressed && ViewportClient && ViewportClient->GetCurrentWidgetAxis() != EAxisList::None)
+		{
+			ViewportClient->SetCurrentWidgetAxis(EAxisList::None);
+		}
 		if (Event == IE_Pressed && !ActiveTool && State.SelectMode != EAnvilSelectMode::Object && (bAlt != bShift) && !bCtrl)
 		{
 			if (HandleMaterialRightButton(ViewportClient, bShift))

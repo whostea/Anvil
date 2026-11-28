@@ -20,6 +20,23 @@ struct FAnvilUVTriangle2D
 };
 
 /**
+ * A face's texture mapping as a plane: UV = RowU/RowV . (x, y, 1), with x, y measured along AxisX / AxisY from
+ * Origin in the face's plane. Captured from a face's current UVs (whatever unwrap made them) and re-applied after
+ * the face changed shape, so the texture stays where it was instead of stretching or resetting.
+ */
+struct FAnvilUVFrame
+{
+	FVector3d Origin = FVector3d::Zero();
+	FVector3d AxisX = FVector3d::UnitX();
+	FVector3d AxisY = FVector3d::UnitY();
+	FVector3d Normal = FVector3d::UnitZ();
+	FVector3d RowU = FVector3d::Zero();
+	FVector3d RowV = FVector3d::Zero();
+	/** False when the face's UVs are not a plane mapping (bent unwrap, degenerate face). */
+	bool bValid = false;
+};
+
+/**
  * Clean-room geometry, topology, UV unwrapping, and StaticMesh conversion engine for Anvil.
  */
 class ANVILEDITOR_API FAnvilMeshOps
@@ -198,6 +215,23 @@ public:
 	// =========================================================================
 	// UV Unwrap & Fast Texture Operations (AnvilUVOps.cpp)
 	// =========================================================================
+	/** Fit a plane mapping to the current UVs of each group (see FAnvilUVFrame). Groups that are not a plane mapping get bValid = false. */
+	static void CaptureUVFrames(const UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>* OnlyGroups, TMap<int32, FAnvilUVFrame>& OutFrames);
+
+	/**
+	 * Texture lock for faces whose shape changed: give each group back the mapping captured before the edit,
+	 * evaluated at its new vertex positions. When the face tilted, the mapping tilts with it around the centroid
+	 * of the group's FixedVertices (the ones the edit did not move), so a face hinged on an edge keeps the texture
+	 * along that edge. Groups without a valid frame are left alone.
+	 */
+	static void ApplyUVFrames(UE::Geometry::FDynamicMesh3& Mesh, const TMap<int32, FAnvilUVFrame>& Frames, const TArray<int32>& Groups, const TSet<int32>* FixedVertices);
+
+	/**
+	 * Split every group in Groups whose triangles are not all in one plane into flat pieces (the first keeps the
+	 * id). A face that bends is a crease you can see but cannot select.
+	 */
+	static void SplitNonPlanarGroups(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& Groups, double AngleToleranceDeg = 1.0);
+
 	static void ApplyBoxPlanarUVs(
 		UE::Geometry::FDynamicMesh3& Mesh,
 		const TArray<int32>* OptionalTriangles,
