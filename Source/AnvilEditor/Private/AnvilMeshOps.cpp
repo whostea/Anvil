@@ -246,7 +246,8 @@ namespace AnvilMeshInternal
 	 *  - the new faces continue the texture of the face next to them, folded over the shared edge, so they
 	 *    fill the place the bevel cut out of it instead of landing somewhere random in UV space.
 	 */
-	static void FinishBevel(FDynamicMesh3& Mesh, const TMap<int32, FAnvilUVFrame>& Frames, const TArray<int32>& NewTris, double UnitsPerUVTile)
+	static void FinishBevel(FDynamicMesh3& Mesh, const TMap<int32, FAnvilUVFrame>& Frames, const TArray<int32>& NewTris, double UnitsPerUVTile,
+		const TArray<FIndex2i>& FlatEdgeFaces = TArray<FIndex2i>())
 	{
 		FDynamicMeshMaterialAttribute* MatAttr = Mesh.Attributes()->GetMaterialID();
 
@@ -259,34 +260,64 @@ namespace AnvilMeshInternal
 				Pending.Add(Tid);
 			}
 		}
-		bool bProgress = true;
-		while (bProgress && Pending.Num() > 0)
+		// A flat piece is a patch of new triangles in one plane, handed whole to an old face in that plane next to it.
+		// Not the strip of a bevel on a flat edge (between two faces in one plane, FlatEdgeFaces): it touches both
+		// faces of that edge and is the new face itself - handed out triangle by triangle it was cut in half along
+		// a diagonal.
+		const double CosFlat = 0.99995;
+		TSet<int32> Visited;
+		for (int32 Seed : Pending.Array())
 		{
-			bProgress = false;
-			for (auto It = Pending.CreateIterator(); It; ++It)
+			if (Visited.Contains(Seed))
 			{
-				const int32 Tid = *It;
-				const FVector3d N = Mesh.GetTriNormal(Tid);
-				const FIndex3i Nbrs = Mesh.GetTriNeighbourTris(Tid);
+				continue;
+			}
+			const FVector3d N = Mesh.GetTriNormal(Seed);
+			TArray<int32> Patch = { Seed };
+			Visited.Add(Seed);
+			TMap<int32, int32> Faces;   // old face in the plane -> a triangle of it next to the patch
+			for (int32 i = 0; i < Patch.Num(); ++i)
+			{
+				const FIndex3i Nbrs = Mesh.GetTriNeighbourTris(Patch[i]);
 				for (int32 j = 0; j < 3; ++j)
 				{
 					const int32 Nbr = Nbrs[j];
-					if (Nbr == IndexConstants::InvalidID || Pending.Contains(Nbr) || !Frames.Contains(Mesh.GetTriangleGroup(Nbr)))
+					if (Nbr == IndexConstants::InvalidID || Mesh.GetTriNormal(Nbr).Dot(N) <= CosFlat)
 					{
 						continue;
 					}
-					if (Mesh.GetTriNormal(Nbr).Dot(N) > 0.99995)
+					if (Pending.Contains(Nbr))
 					{
-						Mesh.SetTriangleGroup(Tid, Mesh.GetTriangleGroup(Nbr));
-						if (MatAttr)
+						if (!Visited.Contains(Nbr))
 						{
-							MatAttr->SetValue(Tid, MatAttr->GetValue(Nbr));
+							Visited.Add(Nbr);
+							Patch.Add(Nbr);
 						}
-						It.RemoveCurrent();
-						bProgress = true;
-						break;
+					}
+					else if (Frames.Contains(Mesh.GetTriangleGroup(Nbr)))
+					{
+						Faces.FindOrAdd(Mesh.GetTriangleGroup(Nbr), Nbr);
 					}
 				}
+			}
+			bool bFlatStrip = false;
+			for (const FIndex2i& Pair : FlatEdgeFaces)
+			{
+				bFlatStrip |= Faces.Contains(Pair.A) && Faces.Contains(Pair.B);
+			}
+			if (Faces.Num() == 0 || bFlatStrip)
+			{
+				continue;
+			}
+			const TPair<int32, int32>& Face = *Faces.CreateConstIterator();
+			for (int32 Tid : Patch)
+			{
+				Mesh.SetTriangleGroup(Tid, Face.Key);
+				if (MatAttr)
+				{
+					MatAttr->SetValue(Tid, MatAttr->GetValue(Face.Value));
+				}
+				Pending.Remove(Tid);
 			}
 		}
 
@@ -2051,6 +2082,19 @@ bool FAnvilMeshOps::BevelEdges(
 		return false;
 	}
 
+	// Edges between two faces in one plane (a loop cut): their strip lies in that plane too, and stays a face.
+	TArray<FIndex2i> FlatEdgeFaces;
+	for (int32 GEId : ValidEdgeIDs)
+	{
+		const FIndex2i G = Topology.Edges[GEId].Groups;
+		const FGroupTopology::FGroup* A = Topology.FindGroupByID(G.A);
+		const FGroupTopology::FGroup* B = Topology.FindGroupByID(G.B);
+		if (A && B && ComputeGroupAverageNormal(Mesh, A->Triangles).Dot(ComputeGroupAverageNormal(Mesh, B->Triangles)) > 0.99995)
+		{
+			FlatEdgeFaces.Add(G);
+		}
+	}
+
 	FMeshBevel Bevel;
 	Bevel.InsetDistance = Width;
 	Bevel.NumSubdivisions = FMath::Clamp(Segments, 0, 16);
@@ -2070,7 +2114,7 @@ bool FAnvilMeshOps::BevelEdges(
 		return false;
 	}
 
-	AnvilMeshInternal::FinishBevel(Mesh, Frames, Bevel.NewTriangles, UnitsPerUVTile);
+	AnvilMeshInternal::FinishBevel(Mesh, Frames, Bevel.NewTriangles, UnitsPerUVTile, FlatEdgeFaces);
 	return true;
 }
 

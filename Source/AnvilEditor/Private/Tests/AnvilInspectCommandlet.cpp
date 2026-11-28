@@ -81,6 +81,32 @@ namespace AnvilInspectLocal
 		return Problems;
 	}
 
+	/** OBJ with one object per polygroup, for a closer look. */
+	void DumpObj(const FDynamicMesh3& Mesh, const FString& Path)
+	{
+		TMap<int32, TArray<int32>> Groups;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			Groups.FindOrAdd(Mesh.GetTriangleGroup(Tid)).Add(Tid);
+		}
+		FString Obj;
+		for (int32 Vid = 0; Vid < Mesh.MaxVertexID(); ++Vid)
+		{
+			const FVector3d P = Mesh.IsVertex(Vid) ? Mesh.GetVertex(Vid) : FVector3d::Zero();
+			Obj += FString::Printf(TEXT("v %.4f %.4f %.4f\n"), P.X, P.Y, P.Z);
+		}
+		for (const TPair<int32, TArray<int32>>& G : Groups)
+		{
+			Obj += FString::Printf(TEXT("g face%d\n"), G.Key);
+			for (int32 Tid : G.Value)
+			{
+				const FIndex3i T = Mesh.GetTriangle(Tid);
+				Obj += FString::Printf(TEXT("f %d %d %d\n"), T.A + 1, T.B + 1, T.C + 1);
+			}
+		}
+		FFileHelper::SaveStringToFile(Obj, *Path);
+	}
+
 	/** Replays every bevel / inset saved by the tool (Saved/AnvilRepro) and reports on the saved and the replayed result. */
 	int32 ReplayRepros()
 	{
@@ -118,6 +144,26 @@ namespace AnvilInspectLocal
 
 			FDynamicMesh3 Replay(Before);
 			const FAnvilGroupTopology Topo(&Replay);
+			if (Kind == 0)
+			{
+				for (int32 Eid : Ids)
+				{
+					if (!Topo.Edges.IsValidIndex(Eid))
+					{
+						continue;
+					}
+					const FGroupTopology::FGroupEdge& E = Topo.Edges[Eid];
+					const FGroupTopology::FGroup* GA = Topo.FindGroupByID(E.Groups.A);
+					const FGroupTopology::FGroup* GB = Topo.FindGroupByID(E.Groups.B);
+					const FVector3d NA = GA ? FAnvilMeshOps::ComputeGroupAverageNormal(Replay, GA->Triangles) : FVector3d::Zero();
+					const FVector3d NB = GB ? FAnvilMeshOps::ComputeGroupAverageNormal(Replay, GB->Triangles) : FVector3d::Zero();
+					UE_LOG(LogAnvilInspect, Display, TEXT("    edge %d: %s -> %s (%d verts), faces %d / %d, normals %s / %s"), Eid,
+						*Replay.GetVertex(E.Span.Vertices[0]).ToString(), *Replay.GetVertex(E.Span.Vertices.Last()).ToString(), E.Span.Vertices.Num(),
+						E.Groups.A, E.Groups.B, *NA.ToString(), *NB.ToString());
+				}
+			}
+			DumpObj(Before, Dir / (FPaths::GetBaseFilename(File) + TEXT("_before.obj")));
+			DumpObj(After, Dir / (FPaths::GetBaseFilename(File) + TEXT("_after.obj")));
 			bool bOk = false;
 			if (Kind == 0)
 			{
@@ -133,6 +179,7 @@ namespace AnvilInspectLocal
 				bOk = FAnvilMeshOps::InsetFaces(Replay, Ids, Amount, Tile, Inner);
 			}
 			UE_LOG(LogAnvilInspect, Display, TEXT("    replay %s"), bOk ? TEXT("ok") : TEXT("FAILED"));
+			DumpObj(Replay, Dir / (FPaths::GetBaseFilename(File) + TEXT("_replay.obj")));
 			Problems += Diagnose(Replay, TEXT("replayed result"));
 		}
 		return Problems;

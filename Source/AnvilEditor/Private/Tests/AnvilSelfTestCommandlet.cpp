@@ -775,6 +775,53 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		}
 		Ctx.Check(Collapsed == 0, Name, FString::Printf(TEXT("%d triangles with collapsed UVs"), Collapsed));
 	}
+	for (int32 Segments = 0; Segments <= 2; ++Segments)
+	{
+		// Bevel of a flat edge (between two faces in one plane, e.g. a loop cut): the strip is a face of its own
+		// between two edges parallel to the old one, not split along a diagonal between the two sides.
+		const FString Name = FString::Printf(TEXT("BevelEdges(flat loop, segments=%d)"), Segments);
+		FDynamicMesh3 Mesh = MakeBox();
+		{
+			FAnvilGroupTopology Topo(&Mesh);
+			FAnvilMeshOps::InsertLoopCut(Mesh, Topo, FindEdgeBetween(Mesh, Topo, Up, Front), 0.5, 1);
+		}
+		const FAnvilGroupTopology Topo(&Mesh);
+		TArray<int32> CutEdges;
+		for (int32 Eid = 0; Eid < Topo.Edges.Num(); ++Eid)
+		{
+			const FIndex2i G = Topo.Edges[Eid].Groups;
+			const FGroupTopology::FGroup* A = Topo.FindGroupByID(G.A);
+			const FGroupTopology::FGroup* B = Topo.FindGroupByID(G.B);
+			if (A && B && FAnvilMeshOps::ComputeGroupAverageNormal(Mesh, A->Triangles).Dot(FAnvilMeshOps::ComputeGroupAverageNormal(Mesh, B->Triangles)) > 0.99)
+			{
+				CutEdges.Add(Eid);
+			}
+		}
+		Ctx.Check(CutEdges.Num() == 4, Name, FString::Printf(TEXT("test setup: %d cut edges found, expected 4"), CutEdges.Num()));
+		const int32 GroupsBefore = NumGroups(Mesh);
+		Ctx.Check(FAnvilMeshOps::BevelEdges(Mesh, Topo, CutEdges, 20.0, Segments, 1.0, Tile), Name, TEXT("returned false"));
+		Validate(Ctx, Name, Mesh, true);
+		ExpectNear(Ctx, Name, TEXT("volume"), Volume(Mesh), BoxVolume);
+		int32 Slanted = 0;
+		FString Where;
+		for (int32 Eid : Mesh.EdgeIndicesItr())
+		{
+			const FIndex2i T = Mesh.GetEdgeT(Eid);
+			if (T.B == IndexConstants::InvalidID || Mesh.GetTriangleGroup(T.A) == Mesh.GetTriangleGroup(T.B))
+			{
+				continue;
+			}
+			const FIndex2i V = Mesh.GetEdgeV(Eid);
+			const FVector3d D = (Mesh.GetVertex(V.B) - Mesh.GetVertex(V.A)).GetSafeNormal();
+			if (FMath::Max3(FMath::Abs(D.X), FMath::Abs(D.Y), FMath::Abs(D.Z)) < 0.9999)
+			{
+				++Slanted;
+				Where = Mesh.GetVertex(V.A).ToString() + TEXT(" -> ") + Mesh.GetVertex(V.B).ToString();
+			}
+		}
+		Ctx.Check(Slanted == 0, Name, FString::Printf(TEXT("%d face edges run on a slant (a face cut along a diagonal), e.g. %s"), Slanted, *Where));
+		Ctx.Check(NumGroups(Mesh) >= GroupsBefore + 4, Name, FString::Printf(TEXT("%d faces, expected at least %d (a strip for each bevelled edge)"), NumGroups(Mesh), GroupsBefore + 4));
+	}
 	{
 		const TCHAR* Name = TEXT("SubdivideFaces+MergeFaces");
 		FDynamicMesh3 Mesh = MakeBox();
