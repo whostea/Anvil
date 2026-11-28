@@ -1522,3 +1522,98 @@ void FAnvilMeshOps::SplitNonPlanarGroups(FDynamicMesh3& Mesh, const TArray<int32
 		}
 	}
 }
+
+void FAnvilMeshOps::WrapUVsFromNeighbours(FDynamicMesh3& Mesh, const TArray<int32>& Groups, const TMap<int32, FAnvilUVFrame>& Known, double UnitsPerUVTile)
+{
+	if (Groups.Num() == 0)
+	{
+		return;
+	}
+	TMap<int32, FAnvilUVFrame> Frames = Known;
+	TMap<int32, TArray<int32>> Buckets = AnvilUVFrameLocal::BucketTriangles(Mesh, &Groups);
+	TSet<int32> Todo;
+	for (const TPair<int32, TArray<int32>>& Pair : Buckets)
+	{
+		Todo.Add(Pair.Key);
+	}
+
+	bool bProgress = true;
+	while (bProgress && Todo.Num() > 0)
+	{
+		bProgress = false;
+		for (auto It = Todo.CreateIterator(); It; ++It)
+		{
+			const int32 Gid = *It;
+			const TArray<int32>& Tris = Buckets[Gid];
+
+			// The textured neighbour this face shares the most edge length with.
+			TMap<int32, double> SharedLength;
+			TMap<int32, TSet<int32>> SharedVerts;
+			for (int32 Tid : Tris)
+			{
+				const FIndex3i TriEdges = Mesh.GetTriEdges(Tid);
+				for (int32 j = 0; j < 3; ++j)
+				{
+					const FIndex2i EdgeT = Mesh.GetEdgeT(TriEdges[j]);
+					const int32 Other = EdgeT.A == Tid ? EdgeT.B : EdgeT.A;
+					if (Other == IndexConstants::InvalidID)
+					{
+						continue;
+					}
+					const int32 Nbr = Mesh.GetTriangleGroup(Other);
+					const FAnvilUVFrame* Frame = Nbr != Gid ? Frames.Find(Nbr) : nullptr;
+					if (!Frame || !Frame->bValid)
+					{
+						continue;
+					}
+					const FIndex2i EdgeV = Mesh.GetEdgeV(TriEdges[j]);
+					SharedLength.FindOrAdd(Nbr) += Distance(Mesh.GetVertex(EdgeV.A), Mesh.GetVertex(EdgeV.B));
+					TSet<int32>& Verts = SharedVerts.FindOrAdd(Nbr);
+					Verts.Add(EdgeV.A);
+					Verts.Add(EdgeV.B);
+				}
+			}
+			int32 Best = INDEX_NONE;
+			double BestLength = 0.0;
+			for (const TPair<int32, double>& L : SharedLength)
+			{
+				if (L.Value > BestLength)
+				{
+					BestLength = L.Value;
+					Best = L.Key;
+				}
+			}
+			if (Best == INDEX_NONE)
+			{
+				continue;
+			}
+
+			// Fold the neighbour's mapping over the shared edge onto this face.
+			TMap<int32, FAnvilUVFrame> Folded;
+			Folded.Add(Gid, Frames[Best]);
+			ApplyUVFrames(Mesh, Folded, { Gid }, &SharedVerts[Best]);
+
+			// Its own plane mapping, for the faces further out.
+			TMap<int32, FAnvilUVFrame> Own;
+			const TArray<int32> Single = { Gid };
+			CaptureUVFrames(Mesh, &Single, Own);
+			if (const FAnvilUVFrame* Frame = Own.Find(Gid))
+			{
+				Frames.Add(Gid, *Frame);
+			}
+			It.RemoveCurrent();
+			bProgress = true;
+		}
+	}
+
+	// Islands with nothing textured around them.
+	if (Todo.Num() > 0)
+	{
+		TArray<int32> Rest;
+		for (int32 Gid : Todo)
+		{
+			Rest.Append(Buckets[Gid]);
+		}
+		ApplyBoxPlanarUVs(Mesh, &Rest, UnitsPerUVTile, FTransform::Identity, false);
+	}
+}

@@ -376,6 +376,128 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		}
 	}
 
+
+	// ---------------------------------------------------------------- bevel of a pillar standing on a floor
+	for (int32 Case = 0; Case < 4; ++Case)
+	{
+		const int32 Segments = (Case % 2) * 2;
+		const bool bInsetPillar = Case >= 2;
+		// A vertical edge whose bottom end is on another face (the floor): the cut in the floor must stay floor -
+		// no sliver faces, floor material - and every new face must continue a neighbour's texture.
+		const FString Name = FString::Printf(TEXT("BevelEdges(pillar on floor, %s, segments=%d)"), bInsetPillar ? TEXT("inset + extrude") : TEXT("box"), Segments);
+		FDynamicMesh3 Mesh = MakeBox();
+		FDynamicMeshMaterialAttribute* Mat = Mesh.Attributes()->GetMaterialID();
+		int32 Floor = FindGroupFacing(Mesh, Down);
+		FVector3d FloorDir = Down;
+		if (bInsetPillar)
+		{
+			// The way a pillar is usually made: inset the top of a slab, pull the middle up.
+			TArray<int32> Inner, Top, Side;
+			FAnvilMeshOps::InsetFaces(Mesh, { FindGroupFacing(Mesh, Up) }, 80.0, Tile, Inner);
+			FAnvilMeshOps::ExtrudeFaces(Mesh, Inner, Up * 288.0, Tile, Top, Side);
+			FloorDir = Up;
+			Floor = INDEX_NONE;   // the floor around the pillar is the four inset strips
+		}
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			const bool bFloor = Mesh.GetTriNormal(Tid).Dot(FloorDir) > 0.999 && (!bInsetPillar || Mesh.GetTriCentroid(Tid).Z < 129.0);
+			Mat->SetValue(Tid, bFloor ? 5 : 3);
+		}
+		const FAnvilGroupTopology Topo(&Mesh);
+		int32 Edge = INDEX_NONE;
+		if (bInsetPillar)
+		{
+			// A vertical pillar edge: both ends above the slab top or on it, running along Z.
+			for (int32 Eid = 0; Eid < Topo.Edges.Num() && Edge == INDEX_NONE; ++Eid)
+			{
+				const TArray<int32>& V = Topo.Edges[Eid].Span.Vertices;
+				const FVector3d A = Mesh.GetVertex(V[0]);
+				const FVector3d B = Mesh.GetVertex(V.Last());
+				if (FMath::Abs(A.X - B.X) < 0.01 && FMath::Abs(A.Y - B.Y) < 0.01 && FMath::Min(A.Z, B.Z) > 127.0 && FMath::Max(A.Z, B.Z) > 400.0)
+				{
+					Edge = Eid;
+				}
+			}
+		}
+		else
+		{
+			Edge = FindEdgeBetween(Mesh, Topo, Front, Right);
+		}
+		Ctx.Check(Edge != INDEX_NONE, Name, TEXT("test setup: pillar edge not found"));
+		const int32 FacesBefore = NumGroups(Mesh);
+		TSet<int32> OldGroups;
+		for (const FGroupTopology::FGroup& G : Topo.Groups)
+		{
+			OldGroups.Add(G.GroupID);
+		}
+		Ctx.Check(FAnvilMeshOps::BevelEdges(Mesh, Topo, { Edge }, 24.0, Segments, 1.0, Tile), Name, TEXT("returned false"));
+		Validate(Ctx, Name, Mesh, true);
+		Ctx.Check(NumGroups(Mesh) == FacesBefore + Segments + 1, Name, FString::Printf(TEXT("%d faces, expected %d (no slivers)"), NumGroups(Mesh), FacesBefore + Segments + 1));
+
+		int32 FloorTrisWrong = 0;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			const bool bFloor = Mesh.GetTriNormal(Tid).Dot(FloorDir) > 0.999 && (!bInsetPillar || Mesh.GetTriCentroid(Tid).Z < 129.0);
+			if (bFloor)
+			{
+				FloorTrisWrong += ((Floor != INDEX_NONE && Mesh.GetTriangleGroup(Tid) != Floor) || Mat->GetValue(Tid) != 5) ? 1 : 0;
+			}
+		}
+		Ctx.Check(FloorTrisWrong == 0, Name, FString::Printf(TEXT("%d floor triangles are not part of the floor face / lost its material"), FloorTrisWrong));
+
+		// Each new face shares an edge with some face across which the texture runs on without a jump.
+		const FDynamicMeshUVOverlay* UVs = Mesh.Attributes()->PrimaryUV();
+		TMap<int32, bool> NewGroupContinuous;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			if (!OldGroups.Contains(Mesh.GetTriangleGroup(Tid)))
+			{
+				NewGroupContinuous.FindOrAdd(Mesh.GetTriangleGroup(Tid), false);
+			}
+		}
+		for (int32 Eid : Mesh.EdgeIndicesItr())
+		{
+			const FIndex2i T = Mesh.GetEdgeT(Eid);
+			if (T.B == IndexConstants::InvalidID)
+			{
+				continue;
+			}
+			const int32 GA = Mesh.GetTriangleGroup(T.A);
+			const int32 GB = Mesh.GetTriangleGroup(T.B);
+			if (GA == GB || (!NewGroupContinuous.Contains(GA) && !NewGroupContinuous.Contains(GB)))
+			{
+				continue;
+			}
+			const FIndex2i V = Mesh.GetEdgeV(Eid);
+			bool bSame = true;
+			for (int32 Vid : { V.A, V.B })
+			{
+				FVector2f UVA, UVB;
+				for (int32 Side = 0; Side < 2; ++Side)
+				{
+					const int32 Tri = Side == 0 ? T.A : T.B;
+					const FIndex3i TV = Mesh.GetTriangle(Tri);
+					const FIndex3i TE = UVs->GetTriangle(Tri);
+					const int32 Corner = TV.A == Vid ? 0 : (TV.B == Vid ? 1 : 2);
+					(Side == 0 ? UVA : UVB) = UVs->GetElement(TE[Corner]);
+				}
+				bSame &= (UVA - UVB).Length() < 1e-3f;
+			}
+			if (bSame)
+			{
+				if (bool* C = NewGroupContinuous.Find(GA)) { *C = true; }
+				if (bool* C = NewGroupContinuous.Find(GB)) { *C = true; }
+			}
+		}
+		int32 Jumps = 0;
+		for (const TPair<int32, bool>& G : NewGroupContinuous)
+		{
+			Jumps += G.Value ? 0 : 1;
+		}
+		Ctx.Check(NewGroupContinuous.Num() == Segments + 1, Name, FString::Printf(TEXT("%d new faces, expected %d"), NewGroupContinuous.Num(), Segments + 1));
+		Ctx.Check(Jumps == 0, Name, FString::Printf(TEXT("%d new faces do not continue the texture of any neighbour"), Jumps));
+	}
+
 	// ---------------------------------------------------------------- texture lock on a bent face
 	{
 		// An unwrapped face (scaled and shifted UVs) whose top edge is pushed out: the texture must keep its size

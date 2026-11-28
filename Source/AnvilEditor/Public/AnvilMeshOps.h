@@ -230,6 +230,14 @@ public:
 	 * Split every group in Groups whose triangles are not all in one plane into flat pieces (the first keeps the
 	 * id). A face that bends is a crease you can see but cannot select.
 	 */
+	/**
+	 * Texture new faces as the continuation of the faces next to them: the neighbour's mapping is folded over
+	 * the shared edge onto the new face (like paper bent over a corner), so the texture runs on without a jump.
+	 * Works outwards from faces with a known mapping (Known, plus each face done along the way); faces that
+	 * touch nothing textured get the default world projection.
+	 */
+	static void WrapUVsFromNeighbours(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& Groups, const TMap<int32, FAnvilUVFrame>& Known, double UnitsPerUVTile);
+
 	static void SplitNonPlanarGroups(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& Groups, double AngleToleranceDeg = 1.0);
 
 	static void ApplyBoxPlanarUVs(

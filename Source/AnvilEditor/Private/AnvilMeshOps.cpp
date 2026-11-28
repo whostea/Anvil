@@ -238,14 +238,62 @@ namespace AnvilMeshInternal
 	}
 
 	/**
-	 * After a bevel: the new faces take the material of the faces they were cut from, nothing ends up bent
-	 * (a bent face is a crease you can see but cannot select), the old faces keep their texture where it was
-	 * and only the new faces get a fresh projection.
+	 * After a bevel:
+	 *  - pieces of the bevel that lie flat in an existing face (the cut where a bevelled edge ends on another
+	 *    face, e.g. a pillar standing on a floor) become part of that face again: same face, same material;
+	 *  - nothing ends up bent (a bent face is a crease you can see but cannot select);
+	 *  - the old faces keep their texture where it was;
+	 *  - the new faces continue the texture of the face next to them, folded over the shared edge, so they
+	 *    fill the place the bevel cut out of it instead of landing somewhere random in UV space.
 	 */
 	static void FinishBevel(FDynamicMesh3& Mesh, const TMap<int32, FAnvilUVFrame>& Frames, const TArray<int32>& NewTris, double UnitsPerUVTile)
 	{
-		InheritMaterialFromNeighbours(Mesh, NewTris);
+		FDynamicMeshMaterialAttribute* MatAttr = Mesh.Attributes()->GetMaterialID();
 
+		// 1. Flat pieces go back into the old face they lie in (flood: a fan of pieces reaches the face through each other).
+		TSet<int32> Pending;
+		for (int32 Tid : NewTris)
+		{
+			if (Mesh.IsTriangle(Tid))
+			{
+				Pending.Add(Tid);
+			}
+		}
+		bool bProgress = true;
+		while (bProgress && Pending.Num() > 0)
+		{
+			bProgress = false;
+			for (auto It = Pending.CreateIterator(); It; ++It)
+			{
+				const int32 Tid = *It;
+				const FVector3d N = Mesh.GetTriNormal(Tid);
+				const FIndex3i Nbrs = Mesh.GetTriNeighbourTris(Tid);
+				for (int32 j = 0; j < 3; ++j)
+				{
+					const int32 Nbr = Nbrs[j];
+					if (Nbr == IndexConstants::InvalidID || Pending.Contains(Nbr) || !Frames.Contains(Mesh.GetTriangleGroup(Nbr)))
+					{
+						continue;
+					}
+					if (Mesh.GetTriNormal(Nbr).Dot(N) > 0.99995)
+					{
+						Mesh.SetTriangleGroup(Tid, Mesh.GetTriangleGroup(Nbr));
+						if (MatAttr)
+						{
+							MatAttr->SetValue(Tid, MatAttr->GetValue(Nbr));
+						}
+						It.RemoveCurrent();
+						bProgress = true;
+						break;
+					}
+				}
+			}
+		}
+
+		// 2. The real new faces take the material of the faces they were cut from.
+		InheritMaterialFromNeighbours(Mesh, Pending.Array());
+
+		// 3. Nothing bent.
 		TSet<int32> Touched;
 		for (int32 Tid : NewTris)
 		{
@@ -264,27 +312,21 @@ namespace AnvilMeshInternal
 		}
 		FAnvilMeshOps::SplitNonPlanarGroups(Mesh, Touched.Array());
 
+		// 4. Old faces: texture stays put (this also covers the pieces merged back into them).
 		TArray<int32> OldGroups;
 		Frames.GetKeys(OldGroups);
 		FAnvilMeshOps::ApplyUVFrames(Mesh, Frames, OldGroups, nullptr);
 
-		TArray<int32> Fresh;
+		// 5. New faces: continue the neighbours' texture over the shared edge.
+		TSet<int32> FreshGroups;
 		for (int32 Tid : Mesh.TriangleIndicesItr())
 		{
-			const FAnvilUVFrame* Frame = Frames.Find(Mesh.GetTriangleGroup(Tid));
-			if (!Frame || !Frame->bValid)
+			if (!Frames.Contains(Mesh.GetTriangleGroup(Tid)))
 			{
-				// A new face, or a piece split off an old one.
-				if (!Frame || NewTris.Contains(Tid))
-				{
-					Fresh.Add(Tid);
-				}
+				FreshGroups.Add(Mesh.GetTriangleGroup(Tid));
 			}
 		}
-		if (Fresh.Num() > 0)
-		{
-			FAnvilMeshOps::ApplyBoxPlanarUVs(Mesh, &Fresh, UnitsPerUVTile, FTransform::Identity, false);
-		}
+		FAnvilMeshOps::WrapUVsFromNeighbours(Mesh, FreshGroups.Array(), Frames, UnitsPerUVTile);
 	}
 
 	// Split ONE polygroup along a plane. Only edges of that group's triangles are split. One of the resulting pieces keeps
