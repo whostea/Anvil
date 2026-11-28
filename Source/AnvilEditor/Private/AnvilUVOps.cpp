@@ -1523,7 +1523,7 @@ void FAnvilMeshOps::SplitNonPlanarGroups(FDynamicMesh3& Mesh, const TArray<int32
 	}
 }
 
-void FAnvilMeshOps::WrapUVsFromNeighbours(FDynamicMesh3& Mesh, const TArray<int32>& Groups, const TMap<int32, FAnvilUVFrame>& Known, double UnitsPerUVTile)
+void FAnvilMeshOps::WrapUVsFromNeighbours(FDynamicMesh3& Mesh, const TArray<int32>& Groups, const TMap<int32, FAnvilUVFrame>& Known, double UnitsPerUVTile, bool bTakeMaterial)
 {
 	if (Groups.Num() == 0)
 	{
@@ -1549,6 +1549,8 @@ void FAnvilMeshOps::WrapUVsFromNeighbours(FDynamicMesh3& Mesh, const TArray<int3
 			// The textured neighbour this face shares the most edge length with.
 			TMap<int32, double> SharedLength;
 			TMap<int32, TSet<int32>> SharedVerts;
+			TMap<int32, TMap<int32, double>> SharedMaterialLength;   // neighbour face -> its material along the shared edge -> length
+			const FDynamicMeshMaterialAttribute* MatAttr = Mesh.HasAttributes() ? Mesh.Attributes()->GetMaterialID() : nullptr;
 			for (int32 Tid : Tris)
 			{
 				const FIndex3i TriEdges = Mesh.GetTriEdges(Tid);
@@ -1567,7 +1569,12 @@ void FAnvilMeshOps::WrapUVsFromNeighbours(FDynamicMesh3& Mesh, const TArray<int3
 						continue;
 					}
 					const FIndex2i EdgeV = Mesh.GetEdgeV(TriEdges[j]);
-					SharedLength.FindOrAdd(Nbr) += Distance(Mesh.GetVertex(EdgeV.A), Mesh.GetVertex(EdgeV.B));
+					const double Len = Distance(Mesh.GetVertex(EdgeV.A), Mesh.GetVertex(EdgeV.B));
+					SharedLength.FindOrAdd(Nbr) += Len;
+					if (MatAttr)
+					{
+						SharedMaterialLength.FindOrAdd(Nbr).FindOrAdd(MatAttr->GetValue(Other)) += Len;
+					}
 					TSet<int32>& Verts = SharedVerts.FindOrAdd(Nbr);
 					Verts.Add(EdgeV.A);
 					Verts.Add(EdgeV.B);
@@ -1586,6 +1593,30 @@ void FAnvilMeshOps::WrapUVsFromNeighbours(FDynamicMesh3& Mesh, const TArray<int3
 			if (Best == INDEX_NONE)
 			{
 				continue;
+			}
+
+			// The whole face takes one material: the one it continues. (Per triangle, the two halves of a bevel
+			// strip could each pick a different neighbour and the strip would look torn.)
+			if (bTakeMaterial && MatAttr)
+			{
+				int32 BestMat = INDEX_NONE;
+				double BestMatLength = -1.0;
+				for (const TPair<int32, double>& M : SharedMaterialLength[Best])
+				{
+					if (M.Value > BestMatLength)
+					{
+						BestMatLength = M.Value;
+						BestMat = M.Key;
+					}
+				}
+				if (BestMat != INDEX_NONE)
+				{
+					FDynamicMeshMaterialAttribute* Writable = Mesh.Attributes()->GetMaterialID();
+					for (int32 Tid : Tris)
+					{
+						Writable->SetValue(Tid, BestMat);
+					}
+				}
 			}
 
 			// Fold the neighbour's mapping over the shared edge onto this face.

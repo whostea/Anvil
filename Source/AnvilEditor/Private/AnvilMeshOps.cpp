@@ -326,7 +326,7 @@ namespace AnvilMeshInternal
 				FreshGroups.Add(Mesh.GetTriangleGroup(Tid));
 			}
 		}
-		FAnvilMeshOps::WrapUVsFromNeighbours(Mesh, FreshGroups.Array(), Frames, UnitsPerUVTile);
+		FAnvilMeshOps::WrapUVsFromNeighbours(Mesh, FreshGroups.Array(), Frames, UnitsPerUVTile, true);
 	}
 
 	// Split ONE polygroup along a plane. Only edges of that group's triangles are split. One of the resulting pieces keeps

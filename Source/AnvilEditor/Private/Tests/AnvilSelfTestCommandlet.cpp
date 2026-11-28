@@ -599,6 +599,53 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		Ctx.Check(Collapsed == 0, Name, FString::Printf(TEXT("%d triangles with collapsed UVs"), Collapsed));
 	}
 
+
+	// ---------------------------------------------------------------- bevel faces take one material, from the faces of the edge
+	for (int32 Segments = 0; Segments <= 3; ++Segments)
+	{
+		// Every face of the box has its own material. The strip(s) of a vertical bevel touch four faces: the two
+		// walls of the edge along their long sides, the top and bottom at their short ends. A strip must be one
+		// material - a wall's - never half wall, half ceiling (the ceiling half looks like a hole).
+		const FString Name = FString::Printf(TEXT("BevelEdges(materials per face, segments=%d)"), Segments);
+		FDynamicMesh3 Mesh = MakeBox();
+		FDynamicMeshMaterialAttribute* Mat = Mesh.Attributes()->GetMaterialID();
+		const int32 FrontGroup = FindGroupFacing(Mesh, Front);
+		const int32 RightGroup = FindGroupFacing(Mesh, Right);
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			const int32 G = Mesh.GetTriangleGroup(Tid);
+			Mat->SetValue(Tid, G == FrontGroup ? 2 : (G == RightGroup ? 3 : (Mesh.GetTriNormal(Tid).Z > 0.5 ? 1 : 0)));
+		}
+		TSet<int32> OldGroups;
+		const FAnvilGroupTopology Topo(&Mesh);
+		for (const FGroupTopology::FGroup& G : Topo.Groups)
+		{
+			OldGroups.Add(G.GroupID);
+		}
+		Ctx.Check(FAnvilMeshOps::BevelEdges(Mesh, Topo, { FindEdgeBetween(Mesh, Topo, Front, Right) }, 24.0, Segments, 1.0, Tile), Name, TEXT("returned false"));
+
+		TMap<int32, TSet<int32>> NewFaceMaterials;
+		for (int32 Tid : Mesh.TriangleIndicesItr())
+		{
+			if (!OldGroups.Contains(Mesh.GetTriangleGroup(Tid)))
+			{
+				NewFaceMaterials.FindOrAdd(Mesh.GetTriangleGroup(Tid)).Add(Mat->GetValue(Tid));
+			}
+		}
+		int32 Mixed = 0;
+		int32 Foreign = 0;
+		for (const TPair<int32, TSet<int32>>& F : NewFaceMaterials)
+		{
+			Mixed += F.Value.Num() > 1 ? 1 : 0;
+			for (int32 M : F.Value)
+			{
+				Foreign += (M != 2 && M != 3) ? 1 : 0;
+			}
+		}
+		Ctx.Check(Mixed == 0, Name, FString::Printf(TEXT("%d new faces are made of more than one material"), Mixed));
+		Ctx.Check(Foreign == 0, Name, FString::Printf(TEXT("%d new faces took the material of the top / bottom instead of a wall of the edge"), Foreign));
+	}
+
 	// ---------------------------------------------------------------- texture lock on a bent face
 	{
 		// An unwrapped face (scaled and shifted UVs) whose top edge is pushed out: the texture must keep its size

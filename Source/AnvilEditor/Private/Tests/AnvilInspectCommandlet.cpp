@@ -5,6 +5,8 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Engine/Level.h"
 #include "Engine/StaticMesh.h"
+#include "Components/StaticMeshComponent.h"
+#include "Materials/MaterialInterface.h"
 #include "Engine/World.h"
 #include "MeshDescription.h"
 #include "Misc/FileHelper.h"
@@ -260,6 +262,37 @@ int32 UAnvilInspectCommandlet::Main(const FString& Params)
 			UE_LOG(LogAnvilInspect, Display, TEXT("  %s %s: %d tris (static mesh %d), %d faces, open edges %d, tiny tris %d, tris turned against their face %d, bent faces %d%s"),
 				bBad ? TEXT("BAD ") : TEXT("ok  "), *Brush->GetActorLabel(), Mesh->TriangleCount(), StaticTris, Groups.Num(),
 				OpenEdges, Tiny, AgainstFace, BentFaces, *Details.Left(2000));
+			{
+				// Material slots and per-face material + UV box, for a closer look at one brush.
+				FString SlotList;
+				if (UStaticMeshComponent* SMC = Brush->GetStaticMeshComponent())
+				{
+					for (int32 i = 0; i < SMC->GetNumMaterials(); ++i)
+					{
+						SlotList += FString::Printf(TEXT(" %d=%s"), i, SMC->GetMaterial(i) ? *SMC->GetMaterial(i)->GetName() : TEXT("None"));
+					}
+				}
+				UE_LOG(LogAnvilInspect, Display, TEXT("      static mesh component slots:%s"), *SlotList);
+				AnvilInspectLocal::Diagnose(*Mesh, TEXT("editable mesh"));
+				const FDynamicMeshUVOverlay* FaceUVs = Mesh->Attributes()->PrimaryUV();
+				const FDynamicMeshMaterialAttribute* FaceMats = Mesh->Attributes()->GetMaterialID();
+				for (const TPair<int32, TArray<int32>>& G : Groups)
+				{
+					FBox2f Box(ForceInit);
+					TSet<int32> Mats;
+					for (int32 Tid : G.Value)
+					{
+						FVector2f A, B, C;
+						FaceUVs->GetTriElements(Tid, A, B, C);
+						Box += A; Box += B; Box += C;
+						Mats.Add(FaceMats->GetValue(Tid));
+					}
+					FString MatStr;
+					for (int32 M : Mats) { MatStr += FString::Printf(TEXT("%d "), M); }
+					UE_LOG(LogAnvilInspect, Display, TEXT("      face %d: %d tris, normal %s, material %s, uv (%.3f,%.3f)-(%.3f,%.3f)"), G.Key, G.Value.Num(),
+						*FAnvilMeshOps::ComputeGroupAverageNormal(*Mesh, G.Value).ToString(), *MatStr, Box.Min.X, Box.Min.Y, Box.Max.X, Box.Max.Y);
+				}
+			}
 			if (UVCollapsed > 0)
 			{
 				UE_LOG(LogAnvilInspect, Display, TEXT("      %d triangles with collapsed UVs:%s"), UVCollapsed, *UVDetails.Left(3000));

@@ -235,8 +235,9 @@ public:
 	 * the shared edge onto the new face (like paper bent over a corner), so the texture runs on without a jump.
 	 * Works outwards from faces with a known mapping (Known, plus each face done along the way); faces that
 	 * touch nothing textured get the default world projection.
+	 * With bTakeMaterial each face also takes, as a whole, the material of the face it continues.
 	 */
-	static void WrapUVsFromNeighbours(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& Groups, const TMap<int32, FAnvilUVFrame>& Known, double UnitsPerUVTile);
+	static void WrapUVsFromNeighbours(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& Groups, const TMap<int32, FAnvilUVFrame>& Known, double UnitsPerUVTile, bool bTakeMaterial = false);
 
 	static void SplitNonPlanarGroups(UE::Geometry::FDynamicMesh3& Mesh, const TArray<int32>& Groups, double AngleToleranceDeg = 1.0);
 
