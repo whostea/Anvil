@@ -498,6 +498,57 @@ int32 UAnvilSelfTestCommandlet::Main(const FString& Params)
 		Ctx.Check(Jumps == 0, Name, FString::Printf(TEXT("%d new faces do not continue the texture of any neighbour"), Jumps));
 	}
 
+
+	// ---------------------------------------------------------------- rounded bevel of a pillar: no holes, nothing inside out
+	for (int32 Segments = 1; Segments <= 5; ++Segments)
+	{
+		for (const double Width : { 12.0, 40.0 })
+		{
+			const FString Name = FString::Printf(TEXT("BevelEdges(pillar, rounded, segments=%d, width=%.0f)"), Segments, Width);
+			FDynamicMesh3 Mesh = MakeBox();
+			TArray<int32> Inner, Top, Side;
+			FAnvilMeshOps::InsetFaces(Mesh, { FindGroupFacing(Mesh, Up) }, 80.0, Tile, Inner);
+			FAnvilMeshOps::ExtrudeFaces(Mesh, Inner, Up * 288.0, Tile, Top, Side);
+			const FAnvilGroupTopology Topo(&Mesh);
+			int32 Edge = INDEX_NONE;
+			for (int32 Eid = 0; Eid < Topo.Edges.Num() && Edge == INDEX_NONE; ++Eid)
+			{
+				const TArray<int32>& V = Topo.Edges[Eid].Span.Vertices;
+				const FVector3d A = Mesh.GetVertex(V[0]);
+				const FVector3d B = Mesh.GetVertex(V.Last());
+				if (FMath::Abs(A.X - B.X) < 0.01 && FMath::Abs(A.Y - B.Y) < 0.01 && FMath::Max(A.Z, B.Z) > 400.0)
+				{
+					Edge = Eid;
+				}
+			}
+			Ctx.Check(FAnvilMeshOps::BevelEdges(Mesh, Topo, { Edge }, Width, Segments, 1.0, Tile), Name, TEXT("returned false"));
+			Validate(Ctx, Name, Mesh, true);
+
+			// Every triangle faces out of the solid: a ray from just in front of it does not start inside.
+			// For this shape (a slab with a pillar on it, both convex) "out" = away from the part it belongs to.
+			int32 Inverted = 0;
+			int32 Degenerate = 0;
+			for (int32 Tid : Mesh.TriangleIndicesItr())
+			{
+				const FVector3d C = Mesh.GetTriCentroid(Tid);
+				const FVector3d N = Mesh.GetTriNormal(Tid);
+				if (Mesh.GetTriArea(Tid) < 1e-3)
+				{
+					++Degenerate;
+					continue;
+				}
+				const bool bPillar = C.Z > 128.5 || (FMath::Abs(N.Z) < 0.5 && C.Z > 127.0 && FMath::Abs(C.X) < 49.0 && FMath::Abs(C.Y) < 49.0);
+				const FVector3d Centre = bPillar ? FVector3d(0, 0, 272) : FVector3d(0, 0, 64);
+				if (N.Dot(C - Centre) < 0.0)
+				{
+					++Inverted;
+				}
+			}
+			Ctx.Check(Inverted == 0, Name, FString::Printf(TEXT("%d triangles face into the solid (they show as holes)"), Inverted));
+			Ctx.Check(Degenerate == 0, Name, FString::Printf(TEXT("%d zero-area triangles"), Degenerate));
+		}
+	}
+
 	// ---------------------------------------------------------------- texture lock on a bent face
 	{
 		// An unwrapped face (scaled and shifted UVs) whose top edge is pushed out: the texture must keep its size
