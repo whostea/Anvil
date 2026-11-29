@@ -120,6 +120,7 @@ public:
 	virtual void Cancel() override;
 	virtual void OnMouseMove(FEditorViewportClient* ViewportClient, int32 MouseX, int32 MouseY) override;
 	virtual bool OnInputKey(FEditorViewportClient* ViewportClient, FKey Key, EInputEvent Event) override;
+	virtual void DrawHUD(FCanvas* Canvas, const FSceneView* View) override;
 	virtual FString GetStatusText() const override;
 
 private:
@@ -130,6 +131,11 @@ private:
 	bool bOnEdges = false;
 	bool bHasAnchor = false;
 	int32 AnchorMouseX = 0;
+	int32 AnchorMouseY = 0;
+	int32 LastMouseX = 0;
+	int32 LastMouseY = 0;
+	/** World units per pixel of the last move, so the guide can mark whole steps. */
+	double LastUnitsPerPixel = 0.25;
 	double BaseValue = 0.0;
 	double CurrentValue = 0.0;
 	TArray<int32> Elements;          // edge ids or group ids captured when the tool started

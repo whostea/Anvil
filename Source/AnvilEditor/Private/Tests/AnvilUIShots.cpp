@@ -10,6 +10,7 @@
 #include "AnvilEditorModule.h"
 #include "AnvilMeshActor.h"
 #include "AnvilSettings.h"
+#include "AnvilTool.h"
 
 #include "AssetCompilingManager.h"
 #include "Containers/Ticker.h"
@@ -265,6 +266,42 @@ namespace AnvilUIShots
 			{
 				M->SetSelectMode(EAnvilSelectMode::Face);
 				M->SetActiveTool(EAnvilActiveTool::LoopCut);
+			}
+		} });
+
+		// Mouse-driven tools: the on-screen slider that shows which way to drag.
+		auto StartInset = []()
+		{
+			UAnvilEditorMode* M = Mode();
+			AAnvilMeshActor* Box = Brushes.IsValidIndex(2) ? Brushes[2].Get() : nullptr;
+			FEditorViewportClient* VC = GCurrentLevelEditingViewportClient;
+			if (!M || !Box || !VC || !VC->Viewport)
+			{
+				return;
+			}
+			M->CancelActiveTool();
+			M->SetSelectMode(EAnvilSelectMode::Face);
+			const UE::Geometry::FGroupTopology& Topo = Box->GetGroupTopology();
+			if (Topo.Groups.Num() > 0)
+			{
+				M->SetFaceSelection({ Topo.Groups[0].GroupID });
+			}
+			M->SetActiveTool(EAnvilActiveTool::Inset);
+			if (FAnvilTool* Tool = M->GetActiveTool())
+			{
+				const FIntPoint Size = VC->Viewport->GetSizeXY();
+				Tool->OnMouseMove(VC, Size.X / 2 - 120, Size.Y / 2);
+			}
+		};
+		Steps.Add({ TEXT("05b_inset_start"), StartInset });
+		Steps.Add({ TEXT("05c_inset_drag"), []()
+		{
+			UAnvilEditorMode* M = Mode();
+			FEditorViewportClient* VC = GCurrentLevelEditingViewportClient;
+			if (FAnvilTool* Tool = M && VC && VC->Viewport ? M->GetActiveTool() : nullptr)
+			{
+				const FIntPoint Size = VC->Viewport->GetSizeXY();
+				Tool->OnMouseMove(VC, Size.X / 2 + 40, Size.Y / 2 - 60);
 			}
 		} });
 
